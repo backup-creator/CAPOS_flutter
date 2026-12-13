@@ -98,6 +98,12 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
     Icons.file_download_outlined,
   ];
 
+  List<LocalBackofficeSection> get _visibleSections => widget.standalone
+      ? _sections
+      : _sections
+            .where((section) => section != LocalBackofficeSection.backup)
+            .toList();
+
   late LocalBackofficeSection _section;
   List<Map<String, dynamic>> _products = [];
   List<Map<String, dynamic>> _categories = [];
@@ -126,7 +132,11 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
   @override
   void initState() {
     super.initState();
-    _section = widget.initialSection;
+    _section =
+        !widget.standalone &&
+            widget.initialSection == LocalBackofficeSection.backup
+        ? LocalBackofficeSection.products
+        : widget.initialSection;
     _online = widget.online;
     if (!widget.standalone) {
       _connectivitySubscription = Connectivity().onConnectivityChanged.listen(
@@ -1075,8 +1085,9 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
             subtitle: Text(
               widget.standalone
                   ? 'Upgrade to view historical Ginansya reports.'
-                  : 'Cloud mode uses receipts stored on this device only; this is not tenant-wide Cloud analytics. Upgrade to view historical Ginansya reports.',
+                  : 'Premium reporting uses receipts stored on this device only; this is not tenant-wide Cloud analytics.',
             ),
+            trailing: Chip(label: Text(widget.standalone ? 'Pro' : 'Premium')),
           ),
         );
       }
@@ -1141,10 +1152,13 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
         : Future.value(const <Map<String, dynamic>>[]),
     builder: (context, snapshot) {
       if (!_isPro) {
-        return const Card(
+        return Card(
           child: ListTile(
-            title: Text('Low stock alerts · CA-POS Pro'),
-            subtitle: Text('Upgrade to view low-stock alerts.'),
+            title: Text(
+              'Low stock alerts · ${widget.standalone ? 'CA-POS Pro' : 'Premium'}',
+            ),
+            subtitle: const Text('Upgrade to view low-stock alerts.'),
+            trailing: Chip(label: Text(widget.standalone ? 'Pro' : 'Premium')),
           ),
         );
       }
@@ -1592,16 +1606,19 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
     if (_loading) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
-    final selectedIndex = _sections.indexOf(_section);
+    final sections = _visibleSections;
+    final selectedIndex = sections.indexOf(_section);
+    final wideNavigation = MediaQuery.sizeOf(context).width >= 840;
     return Scaffold(
       appBar: AppBar(
-        title: Text(_labels[selectedIndex]),
+        automaticallyImplyLeading: !wideNavigation,
+        title: Text(_labels[_section.index]),
         actions: [
           if (widget.onOpenAdminPortal != null)
             TextButton.icon(
               onPressed: widget.onOpenAdminPortal,
               icon: const Icon(Icons.open_in_browser_outlined),
-              label: const Text('Open Admin Portal'),
+              label: const Text('Web Admin Portal'),
             ),
           TextButton.icon(
             onPressed: () => Navigator.of(context).pop(true),
@@ -1610,34 +1627,36 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
           ),
         ],
       ),
-      drawer: Drawer(
-        child: SafeArea(
-          child: ListView(
-            children: [
-              DrawerHeader(
-                child: Align(
-                  alignment: Alignment.bottomLeft,
-                  child: Text(
-                    widget.standalone
-                        ? 'Standalone Backoffice'
-                        : 'Cloud Backoffice · Local Tools',
-                  ),
+      drawer: wideNavigation
+          ? null
+          : Drawer(
+              child: SafeArea(
+                child: ListView(
+                  children: [
+                    DrawerHeader(
+                      child: Align(
+                        alignment: Alignment.bottomLeft,
+                        child: Text(
+                          widget.standalone
+                              ? 'Standalone Backoffice'
+                              : 'Cloud Backoffice · Local Tools',
+                        ),
+                      ),
+                    ),
+                    for (final section in sections)
+                      ListTile(
+                        selected: _section == section,
+                        leading: Icon(_icons[section.index]),
+                        title: Text(_labels[section.index]),
+                        onTap: () {
+                          Navigator.of(context).pop();
+                          setState(() => _section = section);
+                        },
+                      ),
+                  ],
                 ),
               ),
-              for (var index = 0; index < _sections.length; index++)
-                ListTile(
-                  selected: selectedIndex == index,
-                  leading: Icon(_icons[index]),
-                  title: Text(_labels[index]),
-                  onTap: () {
-                    Navigator.of(context).pop();
-                    setState(() => _section = _sections[index]);
-                  },
-                ),
-            ],
-          ),
-        ),
-      ),
+            ),
       body: SafeArea(
         top: false,
         minimum: const EdgeInsets.only(bottom: 12),
@@ -1651,13 +1670,13 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
                   selectedIndex: selectedIndex,
                   labelType: NavigationRailLabelType.none,
                   onDestinationSelected: (index) {
-                    setState(() => _section = _sections[index]);
+                    setState(() => _section = sections[index]);
                   },
                   destinations: [
-                    for (var index = 0; index < _sections.length; index++)
+                    for (final section in sections)
                       NavigationRailDestination(
-                        icon: Icon(_icons[index]),
-                        label: Text(_labels[index]),
+                        icon: Icon(_icons[section.index]),
+                        label: Text(_labels[section.index]),
                       ),
                   ],
                 ),

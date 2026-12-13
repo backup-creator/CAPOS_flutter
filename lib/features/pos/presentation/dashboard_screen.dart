@@ -136,7 +136,7 @@ class DashboardScreen extends StatelessWidget {
                         OutlinedButton.icon(
                           onPressed: onOpenAdminPortal,
                           icon: const Icon(Icons.open_in_browser),
-                          label: const Text('Admin Portal'),
+                          label: const Text('Web Admin Portal'),
                         ),
                     ],
                   ),

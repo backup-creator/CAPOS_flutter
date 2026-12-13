@@ -48,7 +48,19 @@ class HomeScreen extends ConsumerStatefulWidget {
   ConsumerState<HomeScreen> createState() => _HomeScreenState();
 }
 
+enum _CartExitChoice { stay, park, discard }
+
+bool isManagerRole(String role) =>
+    {'tenant_admin', 'owner', 'manager'}.contains(role.toLowerCase());
+
+bool shouldShowWebAdminPortal({
+  required bool standalone,
+  required bool online,
+  required String role,
+}) => !standalone && online && isManagerRole(role);
+
 class _HomeScreenState extends ConsumerState<HomeScreen> {
+  final _scaffoldKey = GlobalKey<ScaffoldState>();
   final _search = TextEditingController();
   final _loyaltySearch = TextEditingController();
   final _pointsSearch = TextEditingController();
@@ -61,6 +73,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   List<Map<String, dynamic>> _receipts = [];
   List<Map<String, dynamic>> _parkedOrders = [];
   Map<String, dynamic> _tenant = {};
+  Map<String, dynamic>? _localStoreProfile;
   Map<String, dynamic> _entitlements = {};
   Map<String, dynamic> _settings = {};
   Map<String, dynamic> _storeSettings = {
@@ -86,6 +99,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   String? _remoteStoreUuid;
   List<AuthorizedRemoteStore> _authorizedRemoteStores = [];
   bool _showingStorePicker = false;
+  bool _drawerOpen = false;
   bool _loading = true;
   bool _locked = false;
   bool _seniorPwd = false;
@@ -112,6 +126,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   PosDatabase get _db => widget.database;
 
   String get _archetype => '${_tenant['store_archetype'] ?? 'retail'}';
+  String get _activeStoreName =>
+      '${_storeSettings['store_name'] ?? _localStoreProfile?['store_name'] ?? _tenant['name'] ?? 'CA POS'}';
+  String get _activeRole =>
+      '${_shift?['cashier_role'] ?? _tenant['role'] ?? ''}'.toLowerCase();
+  bool get _isManagerSession => isManagerRole(_activeRole);
+  bool get _canOpenWebAdminPortal => shouldShowWebAdminPortal(
+    standalone: _localMode,
+    online: _online,
+    role: _activeRole,
+  );
+  bool get _canSystemPop =>
+      !_locked && (_drawerOpen || (_tab == 0 && _cart.isEmpty));
+
   bool get _hasCafe => _moduleEnabled('cafe') || _archetype == 'cafe';
   bool get _hasLoyalty =>
       _moduleEnabled('loyalty') && _loyaltyProgram?['is_enabled'] == true;
@@ -256,6 +283,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         _categories = values[1] as List<Map<String, dynamic>>;
         _staff = values[2] as List<Map<String, dynamic>>;
         _tenant = (values[3] as Map<String, dynamic>?) ?? {};
+        _localStoreProfile = localProfile;
         _entitlements = (values[4] as Map<String, dynamic>?) ?? {};
         _settings = (values[5] as Map<String, dynamic>?) ?? {};
         _day = values[6] as Map<String, dynamic>?;
@@ -531,10 +559,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   Future<void> _openAdminPortal(String target) async {
-    if (_localMode) {
-      _message(
-        'Admin Portal is available after cloud connectivity is configured.',
-      );
+    if (!_canOpenWebAdminPortal) {
+      _message('Web Admin Portal requires an authorized online Cloud session.');
       return;
     }
     FocusManager.instance.primaryFocus?.unfocus();
@@ -704,8 +730,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           standalone: _localMode,
           online: _online,
           userRole: '${manager['role'] ?? ''}',
-          storeName: '${_tenant['name'] ?? 'CA POS'}',
-          onOpenAdminPortal: _localMode
+          storeName: _activeStoreName,
+          onOpenAdminPortal: !_canOpenWebAdminPortal
               ? null
               : () => _openAdminPortal('/settings'),
           onSaveWorkspaceSettings: (settings) async {
@@ -1570,6 +1596,67 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     setState(() => _locked = true);
   }
 
+  Future<void> _handleSystemBack() async {
+    if (!mounted) return;
+    if (_drawerOpen) {
+      _scaffoldKey.currentState?.closeDrawer();
+      return;
+    }
+    if (_locked) return;
+    if (_tab != 0) {
+      setState(() => _tab = 0);
+      return;
+    }
+    if (_cart.isEmpty) return;
+
+    final choice = await showDialog<_CartExitChoice>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Leave the register?'),
+        content: Text(
+          'This cart has ${_cart.length} item(s) and has not been saved.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, _CartExitChoice.stay),
+            child: const Text('Stay'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, _CartExitChoice.park),
+            child: const Text('Park Order'),
+          ),
+          FilledButton(
+            onPressed: () =>
+                Navigator.pop(dialogContext, _CartExitChoice.discard),
+            child: const Text('Discard & Exit'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || choice == null || choice == _CartExitChoice.stay) return;
+
+    if (choice == _CartExitChoice.park) {
+      if (!await _parkCurrentCart() || !mounted) return;
+    } else {
+      setState(() {
+        _cart.clear();
+        _seniorPwd = false;
+        _scPwdId = null;
+        _scPwdName = null;
+        _cartDiscount = null;
+        _discountAuthorization = null;
+        _loyaltyRedeem = false;
+        _pointsCustomer = null;
+        _redeemPoints.clear();
+        _customer = null;
+        _orderType = 'take_out';
+        _tableLabel = null;
+      });
+    }
+
+    await SystemNavigator.pop();
+  }
+
   Future<void> _unlock() async {
     final pin = await _requestPin('Enter PIN to unlock');
     if (pin == null || !context.mounted) return;
@@ -1592,12 +1679,20 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         minimum: const EdgeInsets.only(bottom: 12),
         child: Wrap(
           children: [
-            ListTile(
-              leading: const Icon(Icons.receipt_long),
-              title: const Text('X-Reading'),
-              subtitle: const Text('View live shift totals'),
-              onTap: () => Navigator.pop(context, _ShiftDrawerAction.xReading),
-            ),
+            if (_shift == null)
+              const ListTile(
+                leading: Icon(Icons.info_outline),
+                title: Text('No active shift'),
+                subtitle: Text('Start a shift to access shift actions.'),
+              )
+            else
+              ListTile(
+                leading: const Icon(Icons.receipt_long),
+                title: const Text('X-Reading'),
+                subtitle: const Text('View live shift totals'),
+                onTap: () =>
+                    Navigator.pop(context, _ShiftDrawerAction.xReading),
+              ),
             if (_shift != null) ...[
               ListTile(
                 leading: const Icon(Icons.add_circle_outline),
@@ -1611,18 +1706,20 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 onTap: () =>
                     Navigator.pop(context, _ShiftDrawerAction.pettyCashOut),
               ),
+              ListTile(
+                leading: const Icon(Icons.lock_clock),
+                title: const Text('End Shift'),
+                onTap: () =>
+                    Navigator.pop(context, _ShiftDrawerAction.endShift),
+              ),
             ],
-            ListTile(
-              leading: const Icon(Icons.lock_clock),
-              title: const Text('End Shift'),
-              onTap: () => Navigator.pop(context, _ShiftDrawerAction.endShift),
-            ),
-            ListTile(
-              leading: const Icon(Icons.summarize),
-              title: const Text('End of Day Z-Reading'),
-              onTap: () => Navigator.pop(context, _ShiftDrawerAction.endDay),
-            ),
-            if (_shift == null)
+            if (_day != null)
+              ListTile(
+                leading: const Icon(Icons.summarize),
+                title: const Text('End of Day Z-Reading'),
+                onTap: () => Navigator.pop(context, _ShiftDrawerAction.endDay),
+              ),
+            if (_day != null && _shift == null)
               ListTile(
                 leading: const Icon(Icons.play_arrow),
                 title: const Text('Start Shift'),
@@ -4293,7 +4390,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     if (_loading) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
-    final showStatusInHeader = MediaQuery.sizeOf(context).width >= 720;
+    final width = MediaQuery.sizeOf(context).width;
+    final showStatusInHeader = width >= 720;
+    final phoneLayout = width < 600;
+    final usePrimaryRail = width >= 600 && !_locked;
+    final extendedRail = width >= 900;
     final useLocalDrawerViews = _localMode || !_online;
     return CallbackShortcuts(
       bindings: <ShortcutActivator, VoidCallback>{
@@ -4304,217 +4405,318 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       },
       child: Focus(
         autofocus: true,
-        child: Scaffold(
-          drawer: Drawer(
-            child: SafeArea(
-              child: ListView(
-                padding: EdgeInsets.zero,
+        child: PopScope<void>(
+          canPop: _canSystemPop,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop) unawaited(_handleSystemBack());
+          },
+          child: Scaffold(
+            key: _scaffoldKey,
+            onDrawerChanged: (open) {
+              if (_drawerOpen != open) setState(() => _drawerOpen = open);
+            },
+            drawerEnableOpenDragGesture: !_locked,
+            drawer: _locked
+                ? null
+                : Drawer(
+                    child: SafeArea(
+                      child: ListView(
+                        padding: EdgeInsets.zero,
+                        children: [
+                          DrawerHeader(
+                            child: Align(
+                              alignment: Alignment.bottomLeft,
+                              child: Text(
+                                _activeStoreName,
+                                style: Theme.of(context).textTheme.titleLarge,
+                              ),
+                            ),
+                          ),
+                          ListTile(
+                            leading: const Icon(Icons.receipt_long_outlined),
+                            title: const Text('Receipts'),
+                            onTap: () {
+                              Navigator.of(context).pop();
+                              setState(() => _tab = 1);
+                            },
+                          ),
+                          if (_isManagerSession) ...[
+                            ListTile(
+                              leading: const Icon(
+                                Icons.store_mall_directory_outlined,
+                              ),
+                              title: const Text('Store Backoffice'),
+                              subtitle: const Text('Native tools and settings'),
+                              onTap: () {
+                                Navigator.of(context).pop();
+                                _openLocalBackoffice();
+                              },
+                            ),
+                            if (_canOpenWebAdminPortal)
+                              ListTile(
+                                leading: const Icon(
+                                  Icons.admin_panel_settings_outlined,
+                                ),
+                                title: const Text('Web Admin Portal'),
+                                subtitle: const Text('Open Web Dashboard'),
+                                onTap: () {
+                                  Navigator.of(context).pop();
+                                  _openAdminPortal('/dashboard');
+                                },
+                              ),
+                            if (useLocalDrawerViews)
+                              for (final item in const [
+                                (
+                                  'Products',
+                                  '/products',
+                                  Icons.inventory_2_outlined,
+                                ),
+                                (
+                                  'Inventory',
+                                  '/inventory',
+                                  Icons.warehouse_outlined,
+                                ),
+                                (
+                                  'Reports',
+                                  '/reports',
+                                  Icons.assessment_outlined,
+                                ),
+                              ])
+                                ListTile(
+                                  leading: Icon(item.$3),
+                                  title: Text(item.$1),
+                                  onTap: () =>
+                                      _selectAdminTarget(context, item.$2),
+                                ),
+                          ] else
+                            ListTile(
+                              leading: const Icon(Icons.admin_panel_settings),
+                              title: const Text('Manager / Owner Tools'),
+                              subtitle: const Text('PIN required'),
+                              onTap: () {
+                                Navigator.of(context).pop();
+                                _openLocalBackoffice();
+                              },
+                            ),
+                          const Divider(),
+                          ListTile(
+                            leading: const Icon(Icons.logout),
+                            title: const Text('Sign out'),
+                            onTap: () {
+                              Navigator.of(context).pop();
+                              _logout();
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+            appBar: AppBar(
+              automaticallyImplyLeading: !_locked,
+              title: Row(
                 children: [
-                  DrawerHeader(
-                    child: Align(
-                      alignment: Alignment.bottomLeft,
-                      child: Text(
-                        _tenant['name'] as String? ?? 'CA POS',
-                        style: Theme.of(context).textTheme.titleLarge,
+                  if (_storeSettings['store_logo_blob'] is Uint8List) ...[
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(6),
+                      child: Image.memory(
+                        _storeSettings['store_logo_blob'] as Uint8List,
+                        width: 34,
+                        height: 34,
+                        fit: BoxFit.contain,
                       ),
                     ),
-                  ),
-                  if (useLocalDrawerViews) ...[
-                    ListTile(
-                      leading: const Icon(Icons.store_mall_directory_outlined),
-                      title: const Text('Store Backoffice'),
-                      subtitle: const Text(
-                        'Admin Portal · Local offline tools',
-                      ),
-                      onTap: () {
-                        Navigator.of(context).pop();
-                        _openLocalBackoffice();
-                      },
-                    ),
-                    for (final item in const [
-                      ('Dashboard', '/dashboard', Icons.dashboard_outlined),
-                      ('Products', '/products', Icons.inventory_2_outlined),
-                      ('Inventory', '/inventory', Icons.warehouse_outlined),
-                      ('Sales', '/sales', Icons.point_of_sale),
-                      ('Reports', '/reports', Icons.assessment_outlined),
-                      ('Store Settings', '/settings', Icons.settings_outlined),
-                    ])
-                      ListTile(
-                        leading: Icon(item.$3),
-                        title: Text(item.$1),
-                        onTap: () => _selectAdminTarget(context, item.$2),
-                      ),
-                  ] else ...[
-                    ListTile(
-                      leading: const Icon(Icons.admin_panel_settings_outlined),
-                      title: const Text('Admin Portal'),
-                      subtitle: const Text(
-                        'Full web reporting and workspace tools',
-                      ),
-                      onTap: () {
-                        Navigator.of(context).pop();
-                        _openAdminPortal('/dashboard');
-                      },
-                    ),
-                    for (final item in const [
-                      ('Dashboard', '/dashboard', Icons.dashboard_outlined),
-                      ('Products', '/products', Icons.inventory_2_outlined),
-                      ('Inventory', '/inventory', Icons.warehouse_outlined),
-                      ('Sales', '/sales', Icons.point_of_sale),
-                      ('Reports', '/reports', Icons.assessment_outlined),
-                      ('Store Settings', '/settings', Icons.settings_outlined),
-                    ])
-                      ListTile(
-                        leading: Icon(item.$3),
-                        title: Text(item.$1),
-                        onTap: () => _selectAdminTarget(context, item.$2),
-                      ),
+                    const SizedBox(width: 8),
                   ],
-                  const Divider(),
-                  ListTile(
-                    leading: const Icon(Icons.logout),
-                    title: const Text('Sign out'),
-                    onTap: () {
-                      Navigator.of(context).pop();
-                      _logout();
-                    },
+                  Flexible(
+                    child: Text(
+                      _activeStoreName,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
+                  if (showStatusInHeader && !_locked) ...[
+                    const SizedBox(width: 12),
+                    Expanded(child: _statusBar(compact: true)),
+                  ],
                 ],
               ),
+              actions: _locked
+                  ? const []
+                  : [
+                      if (!_localMode &&
+                          _authorizedRemoteStores.length > 1 &&
+                          !phoneLayout)
+                        IconButton(
+                          tooltip: _shift == null ? 'Switch store' : 'Close the active shift before switching stores',
+                          onPressed: _switchRemoteStore,
+                          icon: const Icon(Icons.storefront_outlined),
+                        ),
+                      if (_tab == 0 && _canUseCameraScanner)
+                        IconButton(
+                          tooltip: 'Scan barcode',
+                          onPressed: _openScanner,
+                          icon: const Icon(Icons.qr_code_scanner),
+                        ),
+                      IconButton(
+                        tooltip: 'Shift / Day actions',
+                        onPressed: _showShiftDrawer,
+                        icon: const Icon(Icons.point_of_sale),
+                      ),
+                      if (_online &&
+                          !_localMode &&
+                          _pending > 0 &&
+                          !phoneLayout)
+                        IconButton(
+                          tooltip: 'Sync pending sales ($_pending)',
+                          onPressed: _syncOnReconnect,
+                          icon: Badge(
+                            label: Text('$_pending'),
+                            child: const Icon(Icons.sync),
+                          ),
+                        ),
+                      IconButton(
+                        tooltip: 'Lock screen',
+                        onPressed: _lock,
+                        icon: const Icon(Icons.lock_outline),
+                      ),
+                      if (phoneLayout &&
+                          ((!_localMode &&
+                                  _authorizedRemoteStores.length > 1) ||
+                              (_online && !_localMode && _pending > 0)))
+                        PopupMenuButton<String>(
+                          tooltip: 'More register actions',
+                          onSelected: (action) {
+                            if (action == 'switch') _switchRemoteStore();
+                            if (action == 'sync') _syncOnReconnect();
+                          },
+                          itemBuilder: (context) => [
+                            if (!_localMode &&
+                                _authorizedRemoteStores.length > 1)
+                              const PopupMenuItem(
+                                value: 'switch',
+                                child: Text('Switch store'),
+                              ),
+                            if (_online && !_localMode && _pending > 0)
+                              PopupMenuItem(
+                                value: 'sync',
+                                child: Text('Sync pending sales ($_pending)'),
+                              ),
+                          ],
+                          child: Icon(
+                            Icons.more_vert,
+                            semanticLabel: _pending > 0
+                                ? 'More actions, $_pending pending'
+                                : 'More actions',
+                          ),
+                        ),
+                    ],
             ),
-          ),
-          appBar: AppBar(
-            title: Row(
+            body: Row(
               children: [
-                if (_storeSettings['store_logo_blob'] is Uint8List) ...[
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(6),
-                    child: Image.memory(
-                      _storeSettings['store_logo_blob'] as Uint8List,
-                      width: 34,
-                      height: 34,
-                      fit: BoxFit.contain,
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                ],
-                Flexible(
-                  flex: 1,
-                  child: Text(
-                    _tenant['name'] as String? ?? 'CA POS',
-                    overflow: TextOverflow.ellipsis,
+                if (usePrimaryRail)
+                  _primaryNavigationRail(extended: extendedRail),
+                Expanded(
+                  child: Stack(
+                    children: [
+                      Column(
+                        children: [
+                          if (!showStatusInHeader && !_locked) _statusBar(),
+                          if (_error != null && !_locked)
+                            MaterialBanner(
+                              content: Text(_error!),
+                              actions: [
+                                TextButton(
+                                  onPressed: () =>
+                                      setState(() => _error = null),
+                                  child: const Text('Dismiss'),
+                                ),
+                              ],
+                            ),
+                          Expanded(
+                            child: switch (_tab) {
+                              0 => _posView(),
+                              1 => _historyView(),
+                              _ => DashboardScreen(
+                                tenant: _tenant,
+                                entitlements: _entitlements,
+                                subscription: _subscription,
+                                storeSettings: _storeSettings,
+                                activeStoreUuid: _remoteStoreUuid,
+                                businessDay: _day,
+                                currentShift: _shift,
+                                lowStockCount: _lowStockCount,
+                                pendingOfflineSales: _pending,
+                                standalone: _localMode,
+                                online: _online,
+                                lastCloudRefresh: _lastCloudRefresh,
+                                onOpenAdminPortal: _canOpenWebAdminPortal
+                                    ? () => _openAdminPortal('/reports')
+                                    : null,
+                              ),
+                            },
+                          ),
+                        ],
+                      ),
+                      if (_locked) _lockScreen(),
+                    ],
                   ),
                 ),
-                if (showStatusInHeader) ...[
-                  const SizedBox(width: 12),
-                  Expanded(flex: 3, child: _statusBar(compact: true)),
-                ],
               ],
             ),
-            actions: [
-              if (!_localMode && _authorizedRemoteStores.length > 1)
-                IconButton(
-                  tooltip: _shift == null
-                      ? 'Switch store'
-                      : 'Close the active shift before switching stores',
-                  onPressed: _switchRemoteStore,
-                  icon: const Icon(Icons.storefront_outlined),
-                ),
-              if (_tab == 0 && _canUseCameraScanner)
-                IconButton(
-                  tooltip: 'Scan barcode',
-                  onPressed: _openScanner,
-                  icon: const Icon(Icons.qr_code_scanner),
-                ),
-              IconButton(
-                tooltip: 'Shift / Day drawer',
-                onPressed: _showShiftDrawer,
-                icon: const Icon(Icons.point_of_sale),
-              ),
-              IconButton(
-                tooltip: 'Lock screen',
-                onPressed: _lock,
-                icon: const Icon(Icons.lock_outline),
-              ),
-              if (_online && !_localMode)
-                IconButton(
-                  tooltip: 'Sync pending sales',
-                  onPressed: _syncOnReconnect,
-                  icon: const Icon(Icons.sync),
-                ),
-            ],
-          ),
-          body: Stack(
-            children: [
-              Column(
-                children: [
-                  if (!showStatusInHeader) _statusBar(),
-                  if (_error != null)
-                    MaterialBanner(
-                      content: Text(_error!),
-                      actions: [
-                        TextButton(
-                          onPressed: () => setState(() => _error = null),
-                          child: const Text('Dismiss'),
-                        ),
-                      ],
-                    ),
-                  Expanded(
-                    child: switch (_tab) {
-                      0 => _posView(),
-                      1 => _historyView(),
-                      _ => DashboardScreen(
-                        tenant: _tenant,
-                        entitlements: _entitlements,
-                        subscription: _subscription,
-                        storeSettings: _storeSettings,
-                        activeStoreUuid: _remoteStoreUuid,
-                        businessDay: _day,
-                        currentShift: _shift,
-                        lowStockCount: _lowStockCount,
-                        pendingOfflineSales: _pending,
-                        standalone: _localMode,
-                        online: _online,
-                        lastCloudRefresh: _lastCloudRefresh,
-                        onOpenAdminPortal: !_localMode && _online
-                            ? () => _openAdminPortal('/reports')
-                            : null,
-                      ),
-                    },
-                  ),
-                ],
-              ),
-              if (_locked && _tab != 2) _lockScreen(),
-            ],
-          ),
-          bottomNavigationBar: NavigationBar(
-            selectedIndex: _tab == 2 ? 0 : _tab + 1,
-            onDestinationSelected: (index) => setState(
-              () => _tab = switch (index) {
-                0 => 2,
-                1 => 0,
-                _ => 1,
-              },
-            ),
-            destinations: const [
-              NavigationDestination(
-                icon: Icon(Icons.dashboard_outlined),
-                label: 'Dashboard',
-              ),
-              NavigationDestination(
-                icon: Icon(Icons.storefront_outlined),
-                label: 'POS',
-              ),
-              NavigationDestination(
-                icon: Icon(Icons.receipt_long_outlined),
-                label: 'Receipts',
-              ),
-            ],
+            bottomNavigationBar: width < 600 && !_locked
+                ? _primaryNavigationBar()
+                : null,
           ),
         ),
       ),
     );
   }
+
+  NavigationRail _primaryNavigationRail({required bool extended}) =>
+      NavigationRail(
+        extended: extended,
+        labelType: extended ? null : NavigationRailLabelType.all,
+        selectedIndex: _tab,
+        onDestinationSelected: (index) => setState(() => _tab = index),
+        destinations: [
+          const NavigationRailDestination(
+            icon: Icon(Icons.storefront_outlined),
+            label: Text('POS'),
+          ),
+          NavigationRailDestination(
+            icon: _pendingBadge(const Icon(Icons.receipt_long_outlined)),
+            label: const Text('Receipts'),
+          ),
+          const NavigationRailDestination(
+            icon: Icon(Icons.dashboard_outlined),
+            label: Text('Dashboard'),
+          ),
+        ],
+      );
+
+  Widget _primaryNavigationBar() => SafeArea(
+    top: false,
+    child: NavigationBar(
+      selectedIndex: _tab,
+      onDestinationSelected: (index) => setState(() => _tab = index),
+      destinations: [
+        const NavigationDestination(
+          icon: Icon(Icons.storefront_outlined),
+          label: 'POS',
+        ),
+        NavigationDestination(
+          icon: _pendingBadge(const Icon(Icons.receipt_long_outlined)),
+          label: 'Receipts',
+        ),
+        const NavigationDestination(
+          icon: Icon(Icons.dashboard_outlined),
+          label: 'Dashboard',
+        ),
+      ],
+    ),
+  );
+
+  Widget _pendingBadge(Widget child) =>
+      _pending > 0 ? Badge(label: Text('$_pending'), child: child) : child;
 
   Widget _statusBar({bool compact = false}) {
     final semantic =
@@ -4865,7 +5067,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     }).toList();
     final content = LayoutBuilder(
       builder: (context, constraints) {
-        final wide = constraints.maxWidth >= 900;
+        final totalWidth = MediaQuery.sizeOf(context).width;
+        final wide =
+            constraints.maxWidth >= 900 ||
+            (totalWidth >= 900 && constraints.maxWidth >= 640);
         if (wide) {
           final scanFirst = _posViewMode == 'SCAN_FIRST';
           final products = _productCatalog(
@@ -4934,95 +5139,92 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       if (_hasLoyalty) _loyaltyControls(),
       if (_pointsLoyaltyEnabled) _pointsControls(),
       Padding(
-        padding: EdgeInsets.fromLTRB(12, 6, 12, 4),
-        child: Row(
-          children: [
-            Expanded(
-              child: TextField(
-                controller: _search,
-                focusNode: _searchFocusNode,
-                autofocus: _posViewMode == 'SCAN_FIRST',
-                onChanged: (_) => setState(() {}),
-                onSubmitted: (value) => _addBarcode(value.trim()),
-                decoration: InputDecoration(
-                  hintText: _posViewMode == 'SCAN_FIRST'
-                      ? 'Scan barcode or enter SKU'
-                      : 'Search products',
-                  prefixIcon: const Icon(Icons.search),
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            if (_localMode)
-              IconButton.filledTonal(
-                tooltip: 'Add product',
-                onPressed: _addLocalProduct,
-                icon: const Icon(Icons.add_box_outlined),
-              ),
-            if (_canUseCameraScanner)
-              IconButton.filledTonal(
-                tooltip: 'Scan barcode',
-                onPressed: _openScanner,
-                icon: const Icon(Icons.qr_code_scanner),
-              ),
-            IconButton(
-              tooltip: 'Park current order',
-              onPressed: _cart.isEmpty ? null : _parkCurrentCart,
-              icon: const Icon(Icons.pause_circle_outline),
-            ),
-            _parkedOrdersButton(),
-            PopupMenuButton<String>(
-              tooltip: 'More POS actions',
-              icon: const Icon(Icons.more_vert),
-              onSelected: (action) {
-                if (action == 'quick_amount') {
-                  _addOpenPriceItem();
-                } else if (action == 'browse_catalog') {
-                  _browseCatalog();
-                } else if (action == 'toggle_mode') {
-                  _setPosViewMode(
-                    _posViewMode == 'TOUCH_TILE' ? 'SCAN_FIRST' : 'TOUCH_TILE',
-                  );
-                } else if (action == 'toggle_images') {
-                  _setProductImagesVisible(!_showProductImages);
-                } else if (action == 'add_product') {
-                  _addLocalProduct();
-                }
-              },
-              itemBuilder: (context) => [
-                if (_localMode)
-                  const PopupMenuItem(
-                    value: 'add_product',
-                    child: Text('Add product'),
-                  ),
-                const PopupMenuItem(
-                  value: 'quick_amount',
-                  child: Text('Quick amount'),
-                ),
-                if (_posViewMode == 'SCAN_FIRST')
-                  const PopupMenuItem(
-                    value: 'browse_catalog',
-                    child: Text('Browse catalog · F3'),
-                  ),
-                PopupMenuItem(
-                  value: 'toggle_mode',
-                  child: Text(
-                    _posViewMode == 'TOUCH_TILE'
-                        ? 'Switch to Scan First'
-                        : 'Switch to Touch Tiles',
+        padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final compact = constraints.maxWidth < 340;
+            return Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _search,
+                    focusNode: _searchFocusNode,
+                    autofocus: _posViewMode == 'SCAN_FIRST',
+                    onChanged: (_) => setState(() {}),
+                    onSubmitted: (value) => _addBarcode(value.trim()),
+                    decoration: InputDecoration(
+                      hintText: _posViewMode == 'SCAN_FIRST'
+                          ? 'Scan barcode or enter SKU'
+                          : 'Search products',
+                      prefixIcon: const Icon(Icons.search),
+                    ),
                   ),
                 ),
-                PopupMenuItem(
-                  value: 'toggle_images',
-                  child: Text(
-                    _showProductImages
-                        ? 'Hide product images'
-                        : 'Show product images',
+                if (_localMode && !compact) ...[
+                  const SizedBox(width: 8),
+                  IconButton.filledTonal(
+                    tooltip: 'Add product',
+                    onPressed: _addLocalProduct,
+                    icon: const Icon(Icons.add_box_outlined),
                   ),
+                ],
+                const SizedBox(width: 8),
+                PopupMenuButton<String>(
+                  tooltip: 'More POS actions',
+                  icon: const Icon(Icons.more_vert),
+                  onSelected: (action) {
+                    if (action == 'quick_amount') {
+                      _addOpenPriceItem();
+                    } else if (action == 'browse_catalog') {
+                      _browseCatalog();
+                    } else if (action == 'toggle_mode') {
+                      _setPosViewMode(
+                        _posViewMode == 'TOUCH_TILE'
+                            ? 'SCAN_FIRST'
+                            : 'TOUCH_TILE',
+                      );
+                    } else if (action == 'toggle_images') {
+                      _setProductImagesVisible(!_showProductImages);
+                    } else if (action == 'add_product') {
+                      _addLocalProduct();
+                    }
+                  },
+                  itemBuilder: (context) => [
+                    if (_localMode)
+                      const PopupMenuItem(
+                        value: 'add_product',
+                        child: Text('Add product'),
+                      ),
+                    const PopupMenuItem(
+                      value: 'quick_amount',
+                      child: Text('Quick amount'),
+                    ),
+                    if (_posViewMode == 'SCAN_FIRST')
+                      const PopupMenuItem(
+                        value: 'browse_catalog',
+                        child: Text('Browse catalog · F3'),
+                      ),
+                    PopupMenuItem(
+                      value: 'toggle_mode',
+                      child: Text(
+                        _posViewMode == 'TOUCH_TILE'
+                            ? 'Switch to Scan First'
+                            : 'Switch to Touch Tiles',
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'toggle_images',
+                      child: Text(
+                        _showProductImages
+                            ? 'Hide product images'
+                            : 'Show product images',
+                      ),
+                    ),
+                  ],
                 ),
               ],
-            ),
-          ],
+            );
+          },
         ),
       ),
       if (_posViewMode == 'TOUCH_TILE') ...[
@@ -5672,14 +5874,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               children: [
                 const Icon(Icons.shopping_bag_outlined, size: 20),
                 const SizedBox(width: 8),
-                Text(
-                  'Current sale',
-                  style: Theme.of(context).textTheme.titleMedium
-                      ?.copyWith(fontWeight: FontWeight.w700),
+                Expanded(
+                  child: Text(
+                    'Current sale',
+                    overflow: TextOverflow.ellipsis,
+                    maxLines: 1,
+                    style: Theme.of(context).textTheme.titleMedium
+                        ?.copyWith(fontWeight: FontWeight.w700),
+                  ),
                 ),
-                const Spacer(),
+                const SizedBox(width: 8),
                 Text(
                   '${_cart.length} ${_cart.length == 1 ? 'item' : 'items'}',
+                  maxLines: 1,
                   style: const TextStyle(color: AppColors.inkSecondary),
                 ),
                 IconButton(
@@ -5975,16 +6182,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         ),
         Text(_money(amount), style: AppTextStyles.price),
       ],
-    ),
-  );
-
-  Widget _parkedOrdersButton() => IconButton(
-    tooltip: 'Parked orders',
-    onPressed: _showParkedOrders,
-    icon: Badge.count(
-      count: _parkedOrders.length,
-      isLabelVisible: _parkedOrders.isNotEmpty,
-      child: const Icon(Icons.pending_actions_outlined),
     ),
   );
 
