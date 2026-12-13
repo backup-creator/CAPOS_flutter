@@ -1851,6 +1851,7 @@ class PosDatabase {
   Future<void> hydrate(
     Map<String, dynamic> data, {
     Map<String, dynamic>? localProfile,
+    String? storeUuid,
   }) async {
     await db.transaction((transaction) async {
       final priorSettingsRows = await transaction.query(
@@ -1868,8 +1869,11 @@ class PosDatabase {
         ))
           if (row['id'] is int) row['id']! as int: row['image_blob'],
       };
-      for (final table in [
+      await transaction.delete(
         'app_data',
+        where: "key NOT LIKE 'business_day:%'",
+      );
+      for (final table in [
         'categories',
         'products',
         'staff',
@@ -2062,6 +2066,12 @@ class PosDatabase {
             ? null
             : jsonEncode(data['business_day']),
       });
+      if (storeUuid != null && storeUuid.isNotEmpty) {
+        await transaction.insert('app_data', {
+          'key': _businessDayStoreKey(storeUuid),
+          'json': jsonEncode(data['business_day']),
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
+      }
       await transaction.insert('current_shift', {
         'id': 1,
         'uuid': data['current_shift']?['uuid'],
@@ -3785,6 +3795,29 @@ class PosDatabase {
     return Map<String, dynamic>.from(
       jsonDecode(rows.first['json']! as String) as Map,
     );
+  }
+
+  String _businessDayStoreKey(String storeUuid) => 'business_day:$storeUuid';
+
+  Future<Map<String, dynamic>?> businessDayForStore(String? storeUuid) async {
+    if (storeUuid == null || storeUuid.isEmpty) {
+      return singleton('business_day');
+    }
+    return appData(_businessDayStoreKey(storeUuid));
+  }
+
+  Future<void> setBusinessDayForStore(
+    String? storeUuid,
+    Map<String, dynamic>? value,
+  ) async {
+    if (storeUuid == null || storeUuid.isEmpty) {
+      await setSingleton('business_day', value);
+      return;
+    }
+    await db.insert('app_data', {
+      'key': _businessDayStoreKey(storeUuid),
+      'json': jsonEncode(value),
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   static Future<void> _registerShift(

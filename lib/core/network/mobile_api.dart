@@ -1,5 +1,8 @@
+import 'dart:convert';
+
 import 'package:dio/dio.dart';
 
+import '../models/remote_store.dart';
 import '../models/offline_sale.dart';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -13,7 +16,12 @@ abstract interface class PosRemoteDataSource {
     required String password,
     required String deviceName,
   });
-  Future<Map<String, dynamic>> bootstrap();
+  Future<Map<String, dynamic>> bootstrap({String? storeUuid});
+  Future<String?> selectedStoreUuid();
+  Future<List<AuthorizedRemoteStore>> authorizedStores();
+  Future<void> saveAuthorizedStores(List<AuthorizedRemoteStore> stores);
+  Future<void> selectStore(String storeUuid);
+  Future<void> clearSelectedStore();
   Future<AdminBridgeSession> requestAdminBridgeUrl({
     required String pin,
     String target = '/dashboard',
@@ -27,31 +35,65 @@ abstract interface class PosRemoteDataSource {
 }
 
 class MobileApi implements PosRemoteDataSource {
-  MobileApi(this.storage)
-    : dio = Dio(
-        BaseOptions(
-          baseUrl: defaultBaseUrl,
-          connectTimeout: const Duration(seconds: 12),
-          receiveTimeout: const Duration(seconds: 20),
-          headers: const {
-            'Accept': 'application/json',
-            'Content-Type': 'application/json',
-          },
-        ),
-      ) {
-    dio.interceptors.add(
+  MobileApi(
+    this.storage, {
+    Dio? dio,
+    Future<String?> Function()? selectedStoreUuidReader,
+    Future<String?> Function()? tokenReader,
+  }) : dio =
+           dio ??
+           Dio(
+             BaseOptions(
+               baseUrl: defaultBaseUrl,
+               connectTimeout: const Duration(seconds: 12),
+               receiveTimeout: const Duration(seconds: 20),
+               headers: const {
+                 'Accept': 'application/json',
+                 'Content-Type': 'application/json',
+               },
+             ),
+           ),
+       _selectedStoreUuidReader =
+           selectedStoreUuidReader ??
+           (() => storage.read(key: selectedStoreUuidKey)),
+       _tokenReader =
+           tokenReader ?? (() => storage.read(key: 'sanctum_token')) {
+    this.dio.interceptors.add(
       InterceptorsWrapper(
         onRequest: (options, handler) async {
-          final token = await storage.read(key: 'sanctum_token');
+          final token = await _tokenReader();
           if (token != null && token.isNotEmpty) {
             options.headers['Authorization'] = 'Bearer $token';
           }
+          if (options.path != 'api/v1/mobile/auth/login') {
+            final storeUuid =
+                options.queryParameters['store_uuid']?.toString() ??
+                await _selectedStoreUuidReader();
+            if (storeUuid != null && storeUuid.isNotEmpty) {
+              options.queryParameters['store_uuid'] = storeUuid;
+              if (options.data is Map) {
+                options.data = <String, dynamic>{
+                  ...Map<String, dynamic>.from(options.data as Map),
+                  'store_uuid': storeUuid,
+                };
+              }
+            }
+          }
           handler.next(options);
+        },
+        onError: (error, handler) async {
+          if (_isInvalidStoreUuidResponse(error)) {
+            await clearSelectedStore();
+            error.requestOptions.extra['storeSelectionRequired'] = true;
+          }
+          handler.next(error);
         },
       ),
     );
   }
 
+  static const selectedStoreUuidKey = 'remote_store_uuid';
+  static const authorizedStoresKey = 'remote_authorized_stores';
   static const defaultBaseUrl = 'http://10.0.2.2:8000';
   static const adminTargets = {
     '/dashboard',
@@ -63,6 +105,8 @@ class MobileApi implements PosRemoteDataSource {
   };
   final FlutterSecureStorage storage;
   final Dio dio;
+  final Future<String?> Function() _selectedStoreUuidReader;
+  final Future<String?> Function() _tokenReader;
 
   @override
   Uri get serverOrigin {
@@ -104,8 +148,73 @@ class MobileApi implements PosRemoteDataSource {
   }
 
   @override
-  Future<Map<String, dynamic>> bootstrap() async =>
-      (await dio.get<Map<String, dynamic>>('api/v1/mobile/bootstrap')).data!;
+  Future<Map<String, dynamic>> bootstrap({String? storeUuid}) async {
+    final selected = storeUuid ?? await selectedStoreUuid();
+    if (selected == null || selected.isEmpty) {
+      throw StateError('Select an authorized store before loading POS data.');
+    }
+    return (await dio.get<Map<String, dynamic>>(
+      'api/v1/mobile/bootstrap',
+      queryParameters: {'store_uuid': selected},
+    )).data!;
+  }
+
+  @override
+  Future<String?> selectedStoreUuid() => _selectedStoreUuidReader();
+
+  @override
+  Future<List<AuthorizedRemoteStore>> authorizedStores() async {
+    final value = await storage.read(key: authorizedStoresKey);
+    if (value == null || value.isEmpty) return const [];
+    final decoded = jsonDecode(value);
+    if (decoded is! List) {
+      throw const FormatException('Saved authorized stores are invalid.');
+    }
+    return decoded.whereType<Map>().map(AuthorizedRemoteStore.fromMap).toList();
+  }
+
+  @override
+  Future<void> saveAuthorizedStores(List<AuthorizedRemoteStore> stores) =>
+      storage.write(
+        key: authorizedStoresKey,
+        value: jsonEncode(stores.map((store) => store.toJson()).toList()),
+      );
+
+  @override
+  Future<void> selectStore(String storeUuid) async {
+    final normalized = storeUuid.trim();
+    if (normalized.isEmpty) {
+      throw ArgumentError.value(storeUuid, 'storeUuid');
+    }
+    await storage.write(key: selectedStoreUuidKey, value: normalized);
+  }
+
+  @override
+  Future<void> clearSelectedStore() =>
+      storage.delete(key: selectedStoreUuidKey);
+
+  bool _isInvalidStoreUuidResponse(DioException error) {
+    if (error.response?.statusCode != 422) return false;
+    final body = error.response?.data;
+    if (body is! Map) return false;
+    final message = '${body['message'] ?? ''}'.toLowerCase();
+    final errors = body['errors'];
+    final hasStoreUuidError =
+        errors is Map &&
+        errors.keys.any((key) => '$key'.toLowerCase() == 'store_uuid');
+    final mentionsStore =
+        message.contains('store_uuid') || message.contains('store');
+    final indicatesInvalidSelection =
+        message.contains('missing') ||
+        message.contains('required') ||
+        message.contains('unauthorized') ||
+        message.contains('unauthorised') ||
+        message.contains('not authorized') ||
+        message.contains('not authorised') ||
+        message.contains('not found') ||
+        message.contains('invalid');
+    return hasStoreUuidError || (mentionsStore && indicatesInvalidSelection);
+  }
 
   @override
   Future<AdminBridgeSession> requestAdminBridgeUrl({
@@ -194,11 +303,21 @@ class MobileApi implements PosRemoteDataSource {
   )).data!;
 
   @override
-  Future<Map<String, dynamic>> syncSales(List<Map<String, dynamic>> sales) =>
-      post(
-        'sales/sync',
-        data: {'sales': sales.map(sanitizeSalePayload).toList()},
-      );
+  Future<Map<String, dynamic>> syncSales(
+    List<Map<String, dynamic>> sales,
+  ) async {
+    final storeUuid = await selectedStoreUuid();
+    if (storeUuid == null || storeUuid.isEmpty) {
+      throw StateError('Select an authorized store before syncing sales.');
+    }
+    return post(
+      'sales/sync',
+      data: {
+        'store_uuid': storeUuid,
+        'sales': sales.map(sanitizeSalePayload).toList(),
+      },
+    );
+  }
 }
 
 class AdminBridgeSession {

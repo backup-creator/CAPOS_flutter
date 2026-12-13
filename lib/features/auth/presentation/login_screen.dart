@@ -7,10 +7,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../../core/network/mobile_api.dart';
+import '../../../core/models/remote_store.dart';
 import '../../../core/persistence/pos_database.dart';
 import '../../../core/providers.dart';
 import '../../../theme/app_theme.dart';
 import 'local_store_screens.dart';
+import 'remote_store_picker_screen.dart';
 
 class LoginScreen extends ConsumerStatefulWidget {
   const LoginScreen({required this.onAuthenticated, this.notice, super.key});
@@ -53,6 +55,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
         await WebViewCookieManager().clearCookies();
       }
       if (!mounted) return;
+      final savedStoreUuid = await api.selectedStoreUuid();
       final response = await api.login(
         email: _email.text.trim(),
         password: _password.text,
@@ -65,15 +68,45 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
         );
       }
       await storage.write(key: 'sanctum_token', value: token);
-      final bootstrap = await api.bootstrap();
+      final stores = authorizedStoresFromLogin(response);
+      await api.saveAuthorizedStores(stores);
+      var selectedStoreUuid = resolveRemoteStoreSelection(
+        stores,
+        savedStoreUuid,
+      );
+      selectedStoreUuid ??= await _chooseRemoteStore(stores);
+      if (!mounted || selectedStoreUuid == null) return;
+      await api.selectStore(selectedStoreUuid);
+      final bootstrap = await api.bootstrap(storeUuid: selectedStoreUuid);
       final PosDatabase database = await ref.read(posDatabaseProvider.future);
-      await database.hydrate(bootstrap);
+      await database.hydrate(bootstrap, storeUuid: selectedStoreUuid);
       if (!context.mounted) return;
       FocusManager.instance.primaryFocus?.unfocus();
       setState(() => _busy = false);
       widget.onAuthenticated();
     } on DioException catch (error) {
       if (!context.mounted) return;
+      if (error.requestOptions.extra['storeSelectionRequired'] == true) {
+        try {
+          final stores = await api.authorizedStores();
+          final selectedStoreUuid = await _chooseRemoteStore(stores);
+          if (!mounted || selectedStoreUuid == null) return;
+          await api.selectStore(selectedStoreUuid);
+          final bootstrap = await api.bootstrap(storeUuid: selectedStoreUuid);
+          final database = await ref.read(posDatabaseProvider.future);
+          await database.hydrate(bootstrap, storeUuid: selectedStoreUuid);
+          if (!mounted) return;
+          setState(() => _busy = false);
+          widget.onAuthenticated();
+          return;
+        } catch (selectionError) {
+          if (!mounted) return;
+          setState(
+            () => _error = 'Could not load the selected store: $selectionError',
+          );
+          return;
+        }
+      }
       final body = error.response?.data;
       final message = body is Map && body['message'] is String
           ? body['message'] as String
@@ -88,6 +121,15 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     } finally {
       if (mounted && _busy) setState(() => _busy = false);
     }
+  }
+
+  Future<String?> _chooseRemoteStore(List<AuthorizedRemoteStore> stores) async {
+    if (stores.length == 1) return stores.single.uuid;
+    return Navigator.of(context).push<String>(
+      MaterialPageRoute<String>(
+        builder: (_) => RemoteStorePickerScreen(stores: stores),
+      ),
+    );
   }
 
   Future<void> _setupStandaloneStore() async {

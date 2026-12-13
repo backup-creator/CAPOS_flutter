@@ -6,6 +6,8 @@ import 'core/persistence/pos_database.dart';
 import 'core/providers.dart';
 import 'features/auth/presentation/login_screen.dart';
 import 'features/auth/presentation/local_store_screens.dart';
+import 'features/auth/presentation/remote_store_picker_screen.dart';
+import 'core/models/remote_store.dart';
 import 'features/pos/presentation/home_screen.dart';
 import 'theme/app_theme.dart';
 
@@ -43,6 +45,9 @@ class _SessionGateState extends ConsumerState<_SessionGate> {
   PosDatabase? _database;
   Map<String, dynamic>? _localProfile;
   String? _logoutWarning;
+  bool _storePickerRequired = false;
+  List<AuthorizedRemoteStore> _authorizedStores = [];
+  String? _storePickerNotice;
 
   @override
   void initState() {
@@ -68,10 +73,46 @@ class _SessionGateState extends ConsumerState<_SessionGate> {
           '${savedPreferences?['theme_seed_key'] ?? 'EMERALD'}';
       var sessionExists = token != null && token.isNotEmpty;
       if (sessionExists) {
-        try {
-          await database.hydrate(await api.bootstrap());
-        } on DioException {
-          sessionExists = await database.appData('tenant') != null;
+        final stores = await api.authorizedStores();
+        final selectedStoreUuid = resolveRemoteStoreSelection(
+          stores,
+          await api.selectedStoreUuid(),
+        );
+        if (selectedStoreUuid == null) {
+          sessionExists = false;
+          if (stores.length > 1) {
+            if (!mounted) return;
+            setState(() {
+              _database = database;
+              _authorizedStores = stores;
+              _storePickerRequired = true;
+              _checkingSession = false;
+            });
+            return;
+          }
+        } else {
+          await api.selectStore(selectedStoreUuid);
+          try {
+            await database.hydrate(
+              await api.bootstrap(storeUuid: selectedStoreUuid),
+              storeUuid: selectedStoreUuid,
+            );
+          } on DioException catch (error) {
+            if (error.requestOptions.extra['storeSelectionRequired'] == true) {
+              sessionExists = false;
+              if (!mounted) return;
+              setState(() {
+                _database = database;
+                _authorizedStores = stores;
+                _storePickerRequired = stores.isNotEmpty;
+                _storePickerNotice =
+                    'That store is no longer authorized. Select a valid store.';
+                _checkingSession = false;
+              });
+              return;
+            }
+            sessionExists = await database.appData('tenant') != null;
+          }
         }
       }
       final localProfile = token == null || token.isEmpty
@@ -90,6 +131,45 @@ class _SessionGateState extends ConsumerState<_SessionGate> {
       setState(() {
         _checkingSession = false;
         _restoreError = 'Could not restore the secure session: $error';
+      });
+    }
+  }
+
+  Future<void> _onRemoteStoreSelected(String storeUuid) async {
+    if (_database == null) return;
+    setState(() {
+      _checkingSession = true;
+      _storePickerRequired = false;
+      _storePickerNotice = null;
+    });
+    try {
+      final api = ref.read(posRemoteDataSourceProvider);
+      await api.selectStore(storeUuid);
+      await _database!.hydrate(
+        await api.bootstrap(storeUuid: storeUuid),
+        storeUuid: storeUuid,
+      );
+      if (!mounted) return;
+      setState(() {
+        _authenticated = true;
+        _checkingSession = false;
+        _restoreError = null;
+      });
+    } on DioException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _checkingSession = false;
+        _storePickerRequired = true;
+        _storePickerNotice = error.response?.statusCode == 422
+            ? 'That store is no longer authorized. Select a valid store.'
+            : 'Could not load the selected store: ${error.message}';
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _checkingSession = false;
+        _storePickerRequired = true;
+        _storePickerNotice = 'Could not load the selected store: $error';
       });
     }
   }
@@ -152,6 +232,13 @@ class _SessionGateState extends ConsumerState<_SessionGate> {
             ),
           ),
         ),
+      );
+    }
+    if (_storePickerRequired) {
+      return RemoteStorePickerScreen(
+        stores: _authorizedStores,
+        onSelected: _onRemoteStoreSelected,
+        notice: _storePickerNotice,
       );
     }
     if (_authenticated && _database != null) {

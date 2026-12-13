@@ -14,6 +14,7 @@ import 'package:uuid/uuid.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../../core/accounting/accounting.dart' as accounting;
+import '../../../core/models/remote_store.dart';
 import '../../../core/network/mobile_api.dart';
 import '../../../core/printing/pos_printer_transport.dart';
 import '../../../core/persistence/pos_database.dart';
@@ -23,6 +24,7 @@ import '../../../core/utils/sale_math.dart';
 import '../../../backoffice/local_backoffice_screen.dart';
 import '../../admin_portal/presentation/admin_pin_dialog.dart';
 import '../../admin_portal/presentation/admin_webview_screen.dart';
+import '../../auth/presentation/remote_store_picker_screen.dart';
 import '../../operations/presentation/pin_pad_dialog.dart';
 import '../../operations/presentation/shift_pin_amount_dialog.dart';
 import '../../printing/presentation/thermal_print_button.dart';
@@ -78,6 +80,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
   bool _online = false;
   bool _localMode = false;
+  String? _remoteStoreUuid;
+  List<AuthorizedRemoteStore> _authorizedRemoteStores = [];
+  bool _showingStorePicker = false;
   bool _loading = true;
   bool _locked = false;
   bool _seniorPwd = false;
@@ -210,6 +215,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   Future<void> _load() async {
     try {
       final localProfile = await _db.localStoreProfile();
+      final remoteStoreUuid = localProfile == null
+          ? await _api.selectedStoreUuid()
+          : null;
+      final authorizedRemoteStores = localProfile == null
+          ? await _api.authorizedStores()
+          : const <AuthorizedRemoteStore>[];
       final values = await Future.wait([
         _db.products(),
         _db.categories(),
@@ -217,7 +228,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         _db.appData('tenant'),
         _db.appData('entitlements'),
         _db.appData('receipt_settings'),
-        _db.singleton('business_day'),
+        _db.businessDayForStore(remoteStoreUuid),
         _db.singleton('current_shift'),
         _db.singleton('loyalty_program'),
         _db.receipts(),
@@ -251,6 +262,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         _cartVoidLogs = values[13] as List<Map<String, dynamic>>;
         _parkedOrders = values[14] as List<Map<String, dynamic>>;
         _localMode = localProfile != null;
+        _remoteStoreUuid = remoteStoreUuid;
+        _authorizedRemoteStores = authorizedRemoteStores;
         _locked = _day == null || _shift == null;
         _loading = false;
       });
@@ -266,6 +279,123 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   Future<void> _refresh() async {
     await _load();
+  }
+
+  Future<void> _refreshRemoteBootstrap({String? storeUuid}) async {
+    final selectedStoreUuid = storeUuid ?? await _api.selectedStoreUuid();
+    if (selectedStoreUuid == null || selectedStoreUuid.isEmpty) {
+      throw StateError(
+        'Select an authorized store before refreshing POS data.',
+      );
+    }
+    await _db.hydrate(
+      await _api.bootstrap(storeUuid: selectedStoreUuid),
+      storeUuid: selectedStoreUuid,
+    );
+  }
+
+  Future<void> _switchRemoteStore() async {
+    if (_localMode || _authorizedRemoteStores.length < 2) return;
+    if (_shift != null) {
+      _message('Close the active shift before switching stores.');
+      return;
+    }
+    final selectedStoreUuid = await Navigator.of(context).push<String>(
+      MaterialPageRoute<String>(
+        builder: (_) => RemoteStorePickerScreen(
+          stores: _authorizedRemoteStores,
+          selectedUuid: _remoteStoreUuid,
+          allowCancel: true,
+        ),
+      ),
+    );
+    if (!mounted ||
+        selectedStoreUuid == null ||
+        selectedStoreUuid == _remoteStoreUuid) {
+      return;
+    }
+    if (_cart.isNotEmpty) {
+      final discardCart = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Switch stores?'),
+          content: const Text(
+            'Switching stores will clear the current cart. Continue?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Switch store'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || discardCart != true) return;
+    }
+    try {
+      await _api.selectStore(selectedStoreUuid);
+      await _refreshRemoteBootstrap(storeUuid: selectedStoreUuid);
+      if (!mounted) return;
+      _cart.clear();
+      await _refresh();
+    } on DioException catch (error) {
+      if (mounted) _message(_serverMessage(error));
+    } catch (error) {
+      if (mounted) _message('Could not switch stores: $error');
+    }
+  }
+
+  Future<void> _promptForValidStore() async {
+    if (_showingStorePicker || !mounted) return;
+    _showingStorePicker = true;
+    try {
+      if (_shift != null) {
+        await showDialog<void>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('Store authorization changed'),
+            content: const Text(
+              'The selected store is no longer authorized. Close the active shift before selecting another store.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('OK'),
+              ),
+            ],
+          ),
+        );
+        return;
+      }
+      final stores = await _api.authorizedStores();
+      if (stores.isEmpty) {
+        _message('No authorized stores are available. Sign in again.');
+        return;
+      }
+      if (!mounted) return;
+      final selectedStoreUuid = await Navigator.of(context).push<String>(
+        MaterialPageRoute<String>(
+          builder: (_) =>
+              RemoteStorePickerScreen(stores: stores, allowCancel: true),
+        ),
+      );
+      if (!mounted || selectedStoreUuid == null) return;
+      await _api.selectStore(selectedStoreUuid);
+      await _refreshRemoteBootstrap(storeUuid: selectedStoreUuid);
+      if (!mounted) return;
+      _cart.clear();
+      await _refresh();
+    } on DioException catch (error) {
+      if (mounted) _message(_serverMessage(error));
+    } catch (error) {
+      if (mounted) _message('Could not select a store: $error');
+    } finally {
+      _showingStorePicker = false;
+    }
   }
 
   Future<bool> _syncPending({bool force = false}) {
@@ -429,7 +559,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final salesFlushed = await _syncPending(force: true);
     if (!context.mounted) return;
     try {
-      await _db.hydrate(await _api.bootstrap());
+      await _refreshRemoteBootstrap();
       if (!context.mounted) return;
       await _refresh();
       if (!context.mounted) return;
@@ -1020,7 +1150,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     await _syncPending();
     if (!context.mounted) return;
     try {
-      await _db.hydrate(await _api.bootstrap());
+      await _refreshRemoteBootstrap();
       if (!context.mounted) return;
       final pendingSales = await _db.pendingSales();
       if (!context.mounted) return;
@@ -1051,6 +1181,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   String _serverMessage(DioException error) {
+    if (error.requestOptions.extra['storeSelectionRequired'] == true) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _promptForValidStore();
+      });
+      return 'Store authorization changed. Select an authorized store.';
+    }
     final body = error.response?.data;
     if (body is Map && body['message'] is String) {
       final message = body['message'] as String;
@@ -1156,8 +1292,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         data: {'pin': pin, 'notes': null},
       );
       if (!context.mounted) return;
-      await _db.setSingleton(
-        'business_day',
+      await _db.setBusinessDayForStore(
+        _remoteStoreUuid,
         result['business_day'] as Map<String, dynamic>,
       );
       await _refresh();
@@ -1818,7 +1954,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         ),
       );
       if (!context.mounted) return;
-      await _db.setSingleton('business_day', null);
+      await _db.setBusinessDayForStore(_remoteStoreUuid, null);
       await _db.setSingleton('current_shift', null);
       if (!context.mounted) return;
       setState(() => _locked = true);
@@ -3835,6 +3971,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               ],
             ),
             actions: [
+              if (!_localMode && _authorizedRemoteStores.length > 1)
+                IconButton(
+                  tooltip: _shift == null
+                      ? 'Switch store'
+                      : 'Close the active shift before switching stores',
+                  onPressed: _switchRemoteStore,
+                  icon: const Icon(Icons.storefront_outlined),
+                ),
               if (_tab == 0 && _canUseCameraScanner)
                 IconButton(
                   tooltip: 'Scan barcode',
@@ -3961,9 +4105,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         label: 'Today ${_money(daySales)}',
         icon: Icons.payments_outlined,
         foreground: Theme.of(context).colorScheme.primary,
-        background: Theme.of(
-          context,
-        ).colorScheme.primary.withValues(alpha: 0.10),
+        background: Theme.of(context).colorScheme.primary
+            .withValues(alpha: 0.10),
         compact: compact,
       ),
     ];
