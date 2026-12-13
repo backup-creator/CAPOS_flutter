@@ -111,7 +111,14 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       final message = body is Map && body['message'] is String
           ? body['message'] as String
           : error.message ?? 'Unable to reach the server.';
-      setState(() => _error = message);
+      setState(() {
+        _error = error.requestOptions.extra['authenticationExpired'] == true
+            ? 'Your session expired. Please sign in again.'
+            : message;
+        if (error.requestOptions.extra['authenticationExpired'] == true) {
+          _password.clear();
+        }
+      });
     } on FormatException catch (error) {
       if (!context.mounted) return;
       setState(() => _error = error.message);
@@ -264,7 +271,8 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                           keyboardType: TextInputType.url,
                           decoration: const InputDecoration(
                             labelText: 'Server URL',
-                            hintText: 'http://10.0.2.2:8000',
+                            hintText:
+                                'https://candera.site or http://10.0.2.2:8000',
                           ),
                           validator: (value) {
                             final uri = Uri.tryParse(value?.trim() ?? '');

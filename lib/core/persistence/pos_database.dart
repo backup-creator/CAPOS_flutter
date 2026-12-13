@@ -12,6 +12,7 @@ import 'package:uuid/uuid.dart';
 
 import '../models/offline_sale.dart';
 import '../media/pos_image_codec.dart';
+import '../licensing/cloud_entitlements.dart';
 import '../security/offline_pin.dart';
 import '../licensing/offline_license_verifier.dart';
 import '../licensing/store_entitlements.dart';
@@ -1708,6 +1709,11 @@ class PosDatabase {
     return product;
   }
 
+  Future<bool> isStandaloneMode() async => await localStoreProfile() != null;
+
+  Future<CloudEntitlements> cloudEntitlements() async =>
+      CloudEntitlements.fromMap(await appData('entitlements'));
+
   Future<bool> isFreshInstall() async {
     const tablesWithStoreData = [
       'app_data',
@@ -1786,6 +1792,13 @@ class PosDatabase {
   }
 
   Future<void> _guardFreeSkuLimit(DatabaseExecutor transaction) async {
+    final profile = await transaction.query(
+      'local_profile',
+      columns: ['id'],
+      where: 'id = 1',
+      limit: 1,
+    );
+    if (profile.isEmpty) return;
     if (await _verifiedProInTransaction(transaction)) return;
     final products = await transaction.query('products', columns: ['json']);
     final count = products.where((row) {
@@ -1798,6 +1811,13 @@ class PosDatabase {
   }
 
   Future<bool> _verifiedProInTransaction(DatabaseExecutor transaction) async {
+    final profile = await transaction.query(
+      'local_profile',
+      columns: ['id'],
+      where: 'id = 1',
+      limit: 1,
+    );
+    if (profile.isEmpty) return false;
     final identityRows = await transaction.query(
       'app_store_identity',
       columns: ['store_uuid', 'license_token', 'last_seen_utc'],
@@ -1924,7 +1944,8 @@ class PosDatabase {
       ]) {
         await transaction.delete(table);
       }
-      for (final key in ['latest_z_reading']) {
+      for (final key in ['latest_z_reading', 'subscription']) {
+        if (!data.containsKey(key)) continue;
         await transaction.insert('app_data', {
           'key': key,
           'json': jsonEncode(data[key]),
@@ -2211,6 +2232,115 @@ class PosDatabase {
     };
   }
 
+  Future<void> saveDeviceSettings({
+    required Map<String, dynamic> settings,
+  }) async {
+    const deviceKeys = {
+      'pos_view_mode',
+      'theme_seed_key',
+      'show_product_images',
+      'printer_enabled',
+      'printer_transport',
+      'printer_target',
+      'printer_paper_mm',
+      'open_drawer_on_cash',
+      'drawer_kick_pin',
+      'receipt_footer_text',
+    };
+    final unexpectedKeys = settings.keys
+        .where((key) => !deviceKeys.contains(key))
+        .toList();
+    if (unexpectedKeys.isNotEmpty) {
+      throw ArgumentError.value(unexpectedKeys, 'settings');
+    }
+
+    final updates = Map<String, dynamic>.from(settings);
+    final existingSettings = await storeSettings() ?? const <String, dynamic>{};
+    if (await isStandaloneMode()) {
+      final entitlements = await currentEntitlements();
+      if (entitlements.isFree &&
+          ((updates['printer_paper_mm'] == 80 &&
+                  existingSettings['printer_paper_mm'] != 80) ||
+              (updates['open_drawer_on_cash'] == true &&
+                  existingSettings['open_drawer_on_cash'] != true))) {
+        throw ProTierRequiredException('This setting requires CA-POS Pro.');
+      }
+    }
+
+    final printerTransport =
+        '${updates['printer_transport'] ?? existingSettings['printer_transport'] ?? 'NONE'}';
+    if (!{
+      'NONE',
+      'WINDOWS_SPOOLER',
+      'ANDROID_BLUETOOTH',
+    }.contains(printerTransport)) {
+      throw ArgumentError.value(printerTransport, 'printer_transport');
+    }
+    final printerPaper = _intOrNull(
+      updates['printer_paper_mm'] ?? existingSettings['printer_paper_mm'] ?? 58,
+    );
+    if (printerPaper != 58 && printerPaper != 80) {
+      throw ArgumentError.value(printerPaper, 'printer_paper_mm');
+    }
+    final drawerPin = _intOrNull(
+      updates['drawer_kick_pin'] ?? existingSettings['drawer_kick_pin'] ?? 2,
+    );
+    if (drawerPin != 2 && drawerPin != 5) {
+      throw ArgumentError.value(drawerPin, 'drawer_kick_pin');
+    }
+
+    await db.transaction((transaction) async {
+      final rows = await transaction.query(
+        'store_settings',
+        where: 'id = 1',
+        limit: 1,
+      );
+      final row = rows.isEmpty ? <String, Object?>{} : rows.first;
+      final stored = rows.isEmpty
+          ? <String, dynamic>{}
+          : Map<String, dynamic>.from(
+              jsonDecode(row['json']! as String) as Map,
+            );
+      final persistedSettings = <String, dynamic>{...stored, ...updates}
+        ..remove('store_logo_blob')
+        ..remove('gcash_qr_blob')
+        ..remove('maya_qr_blob');
+      final values = <String, Object?>{
+        'pos_view_mode':
+            updates['pos_view_mode'] ?? row['pos_view_mode'] ?? 'TOUCH_TILE',
+        'theme_seed_key':
+            updates['theme_seed_key'] ?? row['theme_seed_key'] ?? 'EMERALD',
+        'show_product_images': _nullableBool(
+          updates['show_product_images'] ?? row['show_product_images'] ?? true,
+        ),
+        'printer_enabled': _nullableBool(
+          updates['printer_enabled'] ?? row['printer_enabled'] ?? false,
+        ),
+        'printer_transport':
+            updates['printer_transport'] ?? row['printer_transport'] ?? 'NONE',
+        'printer_target': updates.containsKey('printer_target')
+            ? updates['printer_target']
+            : row['printer_target'],
+        'printer_paper_mm': printerPaper,
+        'open_drawer_on_cash': _nullableBool(
+          updates['open_drawer_on_cash'] ?? row['open_drawer_on_cash'] ?? false,
+        ),
+        'drawer_kick_pin': drawerPin,
+        'receipt_footer_text':
+            updates['receipt_footer_text'] ??
+            row['receipt_footer_text'] ??
+            'Thank you for your purchase!',
+        'json': jsonEncode(persistedSettings),
+      };
+
+      if (rows.isEmpty) {
+        await transaction.insert('store_settings', {'id': 1, ...values});
+      } else {
+        await transaction.update('store_settings', values, where: 'id = 1');
+      }
+    });
+  }
+
   Future<String> storeUuid() async {
     final rows = await db.query(
       'app_store_identity',
@@ -2236,6 +2366,7 @@ class PosDatabase {
     List<int>? publicKeyBytes,
     DateTime? nowUtc,
   }) async {
+    if (!await isStandaloneMode()) return LicenseVerificationResult.free();
     final identity = await licenseIdentity();
     final storeUuid = '${identity['store_uuid']}';
     final token = identity['license_token']?.toString();
@@ -2266,15 +2397,6 @@ class PosDatabase {
       await db.update('app_store_identity', {
         'last_seen_utc': nextLastSeen.toIso8601String(),
       }, where: 'id = 1');
-      await db.insert('entitlements', {
-        'id': 1,
-        'json': jsonEncode({'tier': 'PRO'}),
-      }, conflictAlgorithm: ConflictAlgorithm.replace);
-    } else {
-      await db.insert('entitlements', {
-        'id': 1,
-        'json': jsonEncode({'tier': 'FREE'}),
-      }, conflictAlgorithm: ConflictAlgorithm.replace);
     }
     return result;
   }
@@ -2284,6 +2406,11 @@ class PosDatabase {
     List<int>? publicKeyBytes,
     DateTime? nowUtc,
   }) async {
+    if (!await isStandaloneMode()) {
+      throw StateError(
+        'CAPOS1 licenses are only available in Standalone mode.',
+      );
+    }
     final identity = await licenseIdentity();
     final result =
         await OfflineLicenseVerifier(
@@ -2304,30 +2431,24 @@ class PosDatabase {
       'license_token': token.trim(),
       'last_seen_utc': (nowUtc ?? DateTime.now()).toUtc().toIso8601String(),
     }, where: 'id = 1');
-    await db.insert('entitlements', {
-      'id': 1,
-      'json': jsonEncode({
-        'tier': 'PRO',
-        'licensee': result.licensee,
-        'expires_at': result.expiresAt?.toIso8601String(),
-      }),
-    }, conflictAlgorithm: ConflictAlgorithm.replace);
     return result;
   }
 
   Future<void> removeLicense() async {
+    if (!await isStandaloneMode()) {
+      throw StateError(
+        'CAPOS1 licenses are only available in Standalone mode.',
+      );
+    }
     await db.update('app_store_identity', {
       'license_token': null,
     }, where: 'id = 1');
-    await db.insert('entitlements', {
-      'id': 1,
-      'json': jsonEncode({'tier': 'FREE'}),
-    }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   Future<StoreEntitlements> currentEntitlements({
     List<int>? publicKeyBytes,
   }) async {
+    if (!await isStandaloneMode()) return const StoreEntitlements.free();
     final result = await verifyLicense(publicKeyBytes: publicKeyBytes);
     return result.isPro
         ? const StoreEntitlements.pro()
@@ -2409,8 +2530,7 @@ class PosDatabase {
     final settings = Map<String, dynamic>.from(storeSettings);
     final existingSettings =
         await this.storeSettings() ?? const <String, dynamic>{};
-    final entitlements = await currentEntitlements();
-    if (entitlements.isFree) {
+    if (await isStandaloneMode() && (await currentEntitlements()).isFree) {
       final proSettingsChanged =
           (settings['loyalty_enabled'] == true &&
               existingSettings['loyalty_enabled'] != true) ||

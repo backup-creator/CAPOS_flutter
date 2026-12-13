@@ -375,6 +375,47 @@ void main() {
     expect(profile['tin'], '123-456');
   });
 
+  test(
+    'device settings save without overriding Cloud workspace settings',
+    () async {
+      final database = await _newDatabase();
+      await _seed(database, allowNegativeStock: false);
+
+      await database.saveDeviceSettings(
+        settings: {
+          'pos_view_mode': 'SCAN_FIRST',
+          'theme_seed_key': 'OCEAN',
+          'show_product_images': false,
+          'printer_enabled': true,
+          'printer_transport': 'WINDOWS_SPOOLER',
+          'printer_target': 'Front Desk',
+          'printer_paper_mm': 58,
+          'open_drawer_on_cash': false,
+          'drawer_kick_pin': 2,
+          'receipt_footer_text': 'Printed on this device',
+        },
+      );
+
+      var settings = await database.storeSettings();
+      expect(settings!['allow_negative_stock'], isFalse);
+      expect(settings['pos_view_mode'], 'SCAN_FIRST');
+      expect(settings['theme_seed_key'], 'OCEAN');
+      expect(settings['printer_target'], 'Front Desk');
+      expect(
+        (await database.appData('receipt_settings'))!['store_name'],
+        'Test Store',
+      );
+
+      await _seed(database, allowNegativeStock: true);
+
+      settings = await database.storeSettings();
+      expect(settings!['allow_negative_stock'], isTrue);
+      expect(settings['pos_view_mode'], 'SCAN_FIRST');
+      expect(settings['theme_seed_key'], 'OCEAN');
+      expect(settings['printer_target'], 'Front Desk');
+    },
+  );
+
   test('backup restores valid data and rejects corrupt files without altering live data', () async {
     final directory = await Directory.systemTemp.createTemp(
       'ca_pos_backup_test_',

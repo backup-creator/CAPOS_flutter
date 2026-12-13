@@ -298,6 +298,38 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   Future<void> _switchRemoteStore() async {
     if (_localMode || _authorizedRemoteStores.length < 2) return;
+    final pendingSales = await _db.pendingSales();
+    if (!mounted) return;
+    if (pendingSales.isNotEmpty) {
+      final syncFirst = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Sync sales before switching stores'),
+          content: Text(
+            'You have ${pendingSales.length} unsynced sale(s). Sync them before switching branches.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Not now'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Sync sales'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || syncFirst != true) return;
+      final synced = await _syncPending(force: true);
+      if (!mounted) return;
+      final pendingCount = await _db.pendingCount();
+      if (!mounted) return;
+      if (!synced || pendingCount > 0) {
+        _message('Pending sales must sync before switching stores.');
+        return;
+      }
+    }
     if (_shift != null) {
       _message('Close the active shift before switching stores.');
       return;
@@ -595,6 +627,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     Navigator.of(drawerContext).pop();
     await Future<void>.delayed(Duration.zero);
     if (!mounted) return;
+    if (target == '/settings') {
+      await _openLocalBackoffice(
+        initialSection: LocalBackofficeSection.settings,
+      );
+      return;
+    }
     if (useLocalViews) {
       switch (target) {
         case '/products':
@@ -645,7 +683,33 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           printController: ref.read(posPrintControllerProvider),
           authorizedBy: manager,
           standalone: _localMode,
+          online: _online,
+          userRole: '${manager['role'] ?? ''}',
           storeName: '${_tenant['name'] ?? 'CA POS'}',
+          onOpenAdminPortal: _localMode
+              ? null
+              : () => _openAdminPortal('/settings'),
+          onSaveWorkspaceSettings: (settings) async {
+            final connectivity = await Connectivity().checkConnectivity();
+            if (_localMode ||
+                !_online ||
+                connectivity.every(
+                  (result) => result == ConnectivityResult.none,
+                )) {
+              throw StateError(
+                'Workspace settings require an active internet connection.',
+              );
+            }
+            try {
+              await _api.patchStoreSettings(settings);
+            } on DioException catch (error) {
+              if (error.response?.statusCode == 409) {
+                await _refreshRemoteBootstrap();
+              }
+              rethrow;
+            }
+            await _refreshRemoteBootstrap();
+          },
           onThemeChanged: (themeSeedKey) {
             ref.read(themeSeedKeyProvider.notifier).state = themeSeedKey;
           },
@@ -3781,6 +3845,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     };
     final sale = <String, dynamic>{
       'client_sale_id': saleId,
+      'store_uuid': _localMode ? null : _remoteStoreUuid,
       'shift_uuid': _shift!['uuid'],
       'order_number': numbers.receiptNumber,
       'subtotal': subtotal,

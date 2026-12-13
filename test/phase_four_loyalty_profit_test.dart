@@ -474,6 +474,10 @@ Future<PosDatabase> _newDatabase({bool activatePro = false}) async {
 
 Future<void> _activateTestPro(PosDatabase database) async {
   final storeUuid = await database.storeUuid();
+  await database.saveLocalStoreProfile({
+    'store_uuid': storeUuid,
+    'store_name': 'Phase 4 test',
+  });
   final payload = base64UrlEncode(
     utf8.encode(
       jsonEncode({

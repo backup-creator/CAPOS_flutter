@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -11,6 +12,61 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 void main() {
+  test('API base URLs normalize host roots and trailing /api paths', () {
+    expect(
+      MobileApi.normalizeBaseUrl('https://candera.site'),
+      'https://candera.site',
+    );
+    expect(
+      MobileApi.normalizeBaseUrl('https://candera.site/'),
+      'https://candera.site',
+    );
+    expect(
+      MobileApi.normalizeBaseUrl('https://candera.site/api/'),
+      'https://candera.site',
+    );
+    expect(
+      MobileApi.normalizeBaseUrl('https://candera.site/tenant/api///'),
+      'https://candera.site/tenant',
+    );
+    expect(MobileApi.defaultBaseUrl, MobileApi.localDevelopmentBaseUrl);
+  });
+
+  test('401 and 419 clear token and signal an expired session', () async {
+    for (final statusCode in [401, 419]) {
+      var tokenCleared = false;
+      final api = MobileApi(
+        const FlutterSecureStorage(),
+        selectedStoreUuidReader: () async => null,
+        tokenReader: () async => 'expired-token',
+        invalidTokenClearer: () async {
+          tokenCleared = true;
+        },
+      );
+      addTearDown(api.dispose);
+      api.dio.options.baseUrl = 'https://candera.site/';
+      api.dio.httpClientAdapter = _RecordingAdapter(statusCode: statusCode);
+      final expired = Completer<void>();
+      final subscription = api.authenticationExpired.listen((_) {
+        if (!expired.isCompleted) expired.complete();
+      });
+      addTearDown(subscription.cancel);
+
+      DioException? captured;
+      try {
+        await api.get('auth/me');
+      } on DioException catch (error) {
+        captured = error;
+      }
+
+      expect(captured, isNotNull);
+      expect(captured!.response?.statusCode, statusCode);
+      expect(captured.requestOptions.extra['authenticationExpired'], isTrue);
+      expect(tokenCleared, isTrue);
+      await expired.future;
+    }
+  });
+
   test('single authorized store is selected automatically', () {
     final stores = [
       const AuthorizedRemoteStore(uuid: 'branch-one', name: 'Branch One'),
@@ -80,17 +136,25 @@ void main() {
     'store-scoped sync requests include UUID and stamp routes omit it',
     () async {
       final adapter = _RecordingAdapter();
+      List<AuthorizedRemoteStore>? refreshedStores;
       final api = MobileApi(
         const FlutterSecureStorage(),
         selectedStoreUuidReader: () async => 'branch-uuid-123',
         tokenReader: () async => null,
+        authorizedStoresWriter: (stores) async => refreshedStores = stores,
       );
       api.dio.options.baseUrl = 'http://unit.test/';
       api.dio.httpClientAdapter = adapter;
+      addTearDown(api.dispose);
 
       await api.bootstrap();
       await api.syncSales([
         {'client_sale_id': 'sale-one', 'status': 'completed'},
+        {
+          'client_sale_id': 'sale-two',
+          'store_uuid': 'branch-uuid-456',
+          'status': 'completed',
+        },
       ]);
       await api.post('shifts/start', data: {'pin': '0000'});
       await api.get('business-day/z-reading-preview');
@@ -121,9 +185,15 @@ void main() {
         adapter.requests[0]['uri'].queryParameters['store_uuid'],
         'branch-uuid-123',
       );
+      expect(refreshedStores?.map((store) => store.uuid), [
+        'branch-uuid-123',
+        'branch-uuid-456',
+      ]);
       final syncBody = jsonDecode(adapter.requests[1]['body']);
       expect(syncBody['store_uuid'], 'branch-uuid-123');
-      expect(syncBody['sales'].single['client_sale_id'], 'sale-one');
+      expect(syncBody['sales'][0]['client_sale_id'], 'sale-one');
+      expect(syncBody['sales'][0]['store_uuid'], 'branch-uuid-123');
+      expect(syncBody['sales'][1]['store_uuid'], 'branch-uuid-456');
       expect(
         jsonDecode(adapter.requests[2]['body'])['store_uuid'],
         'branch-uuid-123',
@@ -181,6 +251,9 @@ void main() {
 }
 
 class _RecordingAdapter implements HttpClientAdapter {
+  _RecordingAdapter({this.statusCode = 200});
+
+  final int statusCode;
   final requests = <Map<String, dynamic>>[];
 
   @override
@@ -194,8 +267,15 @@ class _RecordingAdapter implements HttpClientAdapter {
         : await utf8.decoder.bind(requestStream).join();
     requests.add({'uri': options.uri, 'body': body});
     return ResponseBody.fromString(
-      jsonEncode({'ok': true, 'sales': []}),
-      200,
+      jsonEncode({
+        'ok': true,
+        'sales': [],
+        'stores': [
+          {'store_uuid': 'branch-uuid-123', 'name': 'Branch One'},
+          {'store_uuid': 'branch-uuid-456', 'name': 'Branch Two'},
+        ],
+      }),
+      statusCode,
       headers: {
         Headers.contentTypeHeader: [Headers.jsonContentType],
       },

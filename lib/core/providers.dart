@@ -9,9 +9,11 @@ final secureStorageProvider = Provider<FlutterSecureStorage>(
   (ref) => const FlutterSecureStorage(),
 );
 
-final mobileApiProvider = Provider<MobileApi>(
-  (ref) => MobileApi(ref.watch(secureStorageProvider)),
-);
+final mobileApiProvider = Provider<MobileApi>((ref) {
+  final api = MobileApi(ref.watch(secureStorageProvider));
+  ref.onDispose(api.dispose);
+  return api;
+});
 
 final posRemoteDataSourceProvider = Provider<PosRemoteDataSource>(
   (ref) => ref.watch(mobileApiProvider),

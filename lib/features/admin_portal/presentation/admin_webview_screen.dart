@@ -37,7 +37,7 @@ class _AdminWebViewScreenState extends State<AdminWebViewScreen> {
   void initState() {
     super.initState();
     if (!_supportsEmbeddedWebView) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
         if (!mounted || !context.mounted) return;
         showDialog<void>(
           context: context,
@@ -45,8 +45,7 @@ class _AdminWebViewScreenState extends State<AdminWebViewScreen> {
           builder: (dialogContext) => AlertDialog(
             title: const Text('Open Admin Portal in your browser'),
             content: const Text(
-              'This desktop build does not embed the mobile WebView. '
-              'Copy the short-lived admin link and open it in your browser.',
+              'Copy the short-lived admin link and open it in your browser manually.',
             ),
             actions: [
               TextButton(

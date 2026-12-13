@@ -1,6 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter/services.dart';
 
 import 'package:file_picker/file_picker.dart';
@@ -18,6 +21,7 @@ import '../core/printing/pos_printer_transport.dart';
 import '../core/persistence/pos_database.dart';
 import '../core/security/offline_pin.dart';
 import '../core/licensing/offline_license_verifier.dart';
+import '../core/licensing/cloud_entitlements.dart';
 import '../core/licensing/store_entitlements.dart';
 import '../core/media/pos_image_codec.dart';
 import '../features/operations/presentation/pin_pad_dialog.dart';
@@ -41,8 +45,12 @@ class LocalBackofficeScreen extends StatefulWidget {
     required this.printController,
     required this.authorizedBy,
     required this.standalone,
+    required this.online,
+    required this.userRole,
     required this.storeName,
+    required this.onSaveWorkspaceSettings,
     required this.onThemeChanged,
+    this.onOpenAdminPortal,
     this.onAdjustLoyaltyPoints,
     this.initialSection = LocalBackofficeSection.products,
     super.key,
@@ -52,8 +60,13 @@ class LocalBackofficeScreen extends StatefulWidget {
   final PosPrintController printController;
   final Map<String, dynamic> authorizedBy;
   final bool standalone;
+  final bool online;
+  final String userRole;
   final String storeName;
+  final Future<void> Function(Map<String, dynamic> settings)
+  onSaveWorkspaceSettings;
   final ValueChanged<String> onThemeChanged;
+  final Future<void> Function()? onOpenAdminPortal;
   final Future<bool> Function(Map<String, dynamic> adjustment)?
   onAdjustLoyaltyPoints;
   final LocalBackofficeSection initialSection;
@@ -103,7 +116,9 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
   bool _loading = true;
   bool _working = false;
   bool _isPro = false;
+  bool _online = false;
   DateTimeRange? _salesDateRange;
+  StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
 
   PosDatabase get _db => widget.database;
   PosCsvService get _csv => PosCsvService(_db);
@@ -112,7 +127,48 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
   void initState() {
     super.initState();
     _section = widget.initialSection;
+    _online = widget.online;
+    if (!widget.standalone) {
+      _connectivitySubscription = Connectivity().onConnectivityChanged.listen(
+        (results) {
+          if (!mounted) return;
+          setState(
+            () => _online = results.any(
+              (result) => result != ConnectivityResult.none,
+            ),
+          );
+        },
+        onError: (Object error) {
+          if (!mounted) return;
+          setState(() => _online = false);
+          _notify('Connectivity check failed; workspace saves are disabled.');
+        },
+      );
+      _checkConnectivity();
+    }
     _load();
+  }
+
+  Future<void> _checkConnectivity() async {
+    try {
+      final results = await Connectivity().checkConnectivity();
+      if (!mounted) return;
+      setState(
+        () => _online = results.any(
+          (result) => result != ConnectivityResult.none,
+        ),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _online = false);
+      _notify('Connectivity check failed; workspace saves are disabled.');
+    }
+  }
+
+  @override
+  void dispose() {
+    _connectivitySubscription?.cancel();
+    super.dispose();
   }
 
   Future<void> _load() async {
@@ -129,6 +185,8 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
         _db.db.query('drawer_movements', orderBy: 'id DESC'),
       ]);
       final entitlements = await _db.currentEntitlements();
+      final cloudEntitlements = await _db.cloudEntitlements();
+      final standalone = await _db.isStandaloneMode();
       if (!mounted) return;
       setState(() {
         _products = values[0] as List<Map<String, dynamic>>;
@@ -143,7 +201,7 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
         _drawerMovements = (values[8] as List)
             .map((row) => Map<String, dynamic>.from(row as Map))
             .toList();
-        _isPro = entitlements.isPro;
+        _isPro = standalone ? entitlements.isPro : cloudEntitlements.isPremium;
         _loading = false;
       });
     } catch (error) {
@@ -710,7 +768,7 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
 
   Widget _sectionHeading({
     required String description,
-    required VoidCallback onAdd,
+    required VoidCallback? onAdd,
     required String addLabel,
   }) => Padding(
     padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
@@ -723,13 +781,25 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
           ),
         ),
         FilledButton.icon(
-          onPressed: _working ? null : onAdd,
+          onPressed: _working || onAdd == null ? null : onAdd,
           icon: const Icon(Icons.add),
           label: Text(addLabel),
         ),
       ],
     ),
   );
+
+  Widget _cloudPhaseTwoNotice(String title, String detail) {
+    if (widget.standalone) return const SizedBox.shrink();
+    return Card(
+      margin: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+      child: ListTile(
+        leading: const Icon(Icons.cloud_sync_outlined),
+        title: Text(title),
+        subtitle: Text(detail),
+      ),
+    );
+  }
 
   Widget _productsSection() {
     final query = _search.trim().toLowerCase();
@@ -751,9 +821,15 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
     }).toList();
     return Column(
       children: [
+        _cloudPhaseTwoNotice(
+          'Cloud catalog is read-only here',
+          'Products and categories are shown from the latest bootstrap. Native cloud create, edit, import, and image-write endpoints are planned for Phase 2. Use Open Admin Portal for advanced catalog changes.',
+        ),
         _sectionHeading(
-          description: 'Manage products, prices, tax categories, and variants.',
-          onAdd: () => _editProduct(),
+          description: widget.standalone
+              ? 'Manage products, prices, tax categories, and variants.'
+              : 'Browse products, prices, tax categories, and variants.',
+          onAdd: widget.standalone ? () => _editProduct() : null,
           addLabel: 'Add product',
         ),
         Padding(
@@ -770,7 +846,9 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
                   label: const Text('CSV Template'),
                 ),
                 OutlinedButton.icon(
-                  onPressed: _working ? null : _importProductsCsv,
+                  onPressed: _working || !widget.standalone
+                      ? null
+                      : _importProductsCsv,
                   icon: const Icon(Icons.upload_file_outlined),
                   label: const Text('Import Products (CSV)'),
                 ),
@@ -947,14 +1025,18 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
                             IconButton(
                               tooltip: 'Change product thumbnail',
                               visualDensity: VisualDensity.compact,
-                              onPressed: () => _selectProductImage(product),
+                              onPressed: widget.standalone
+                                  ? () => _selectProductImage(product)
+                                  : null,
                               icon: const Icon(Icons.image_outlined, size: 18),
                             ),
                             if (product['image_blob'] != null)
                               IconButton(
                                 tooltip: 'Clear product thumbnail',
                                 visualDensity: VisualDensity.compact,
-                                onPressed: () => _clearProductImage(product),
+                                onPressed: widget.standalone
+                                    ? () => _clearProductImage(product)
+                                    : null,
                                 icon: const Icon(
                                   Icons.hide_image_outlined,
                                   size: 18,
@@ -963,7 +1045,9 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
                           ],
                         ),
                       ),
-                      onTap: () => _editProduct(product),
+                      onTap: widget.standalone
+                          ? () => _editProduct(product)
+                          : null,
                     );
                   },
                 ),
@@ -1148,9 +1232,15 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
       );
     return Column(
       children: [
+        _cloudPhaseTwoNotice(
+          'Cloud categories are read-only here',
+          'Category create, edit, and delete operations need Phase 2 Cloud write endpoints. Use Open Admin Portal for advanced catalog changes.',
+        ),
         _sectionHeading(
-          description: 'Organize products and control category ordering.',
-          onAdd: () => _editCategory(),
+          description: widget.standalone
+              ? 'Organize products and control category ordering.'
+              : 'Browse categories and product counts.',
+          onAdd: widget.standalone ? () => _editCategory() : null,
           addLabel: 'Add category',
         ),
         Expanded(
@@ -1172,17 +1262,29 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
                       subtitle: Text(
                         '$count active products · ${category['slug']}',
                       ),
-                      trailing: PopupMenuButton<String>(
-                        onSelected: (action) {
-                          if (action == 'edit') _editCategory(category);
-                          if (action == 'delete') _deleteCategory(category);
-                        },
-                        itemBuilder: (_) => const [
-                          PopupMenuItem(value: 'edit', child: Text('Edit')),
-                          PopupMenuItem(value: 'delete', child: Text('Delete')),
-                        ],
-                      ),
-                      onTap: () => _editCategory(category),
+                      trailing: widget.standalone
+                          ? PopupMenuButton<String>(
+                              onSelected: (action) {
+                                if (action == 'edit') _editCategory(category);
+                                if (action == 'delete') {
+                                  _deleteCategory(category);
+                                }
+                              },
+                              itemBuilder: (_) => const [
+                                PopupMenuItem(
+                                  value: 'edit',
+                                  child: Text('Edit'),
+                                ),
+                                PopupMenuItem(
+                                  value: 'delete',
+                                  child: Text('Delete'),
+                                ),
+                              ],
+                            )
+                          : null,
+                      onTap: widget.standalone
+                          ? () => _editCategory(category)
+                          : null,
                     );
                   },
                 ),
@@ -1201,9 +1303,15 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
     }).toList();
     return Column(
       children: [
+        _cloudPhaseTwoNotice(
+          'Cloud stock adjustments are read-only here',
+          'Stock movement creation and adjustment need Phase 2 Cloud write endpoints. Existing movements remain viewable; use Open Admin Portal for advanced stock tasks.',
+        ),
         _sectionHeading(
-          description: 'Record audited stock-in, adjustments, and losses.',
-          onAdd: _addStockMovement,
+          description: widget.standalone
+              ? 'Record audited stock-in, adjustments, and losses.'
+              : 'Review stock-in, adjustments, and loss history.',
+          onAdd: widget.standalone ? _addStockMovement : null,
           addLabel: 'Record movement',
         ),
         Padding(
@@ -1336,9 +1444,15 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
 
   Widget _staffSection() => Column(
     children: [
+      _cloudPhaseTwoNotice(
+        'Cloud staff is read-only here',
+        'Staff and PIN changes need Phase 2 Cloud write endpoints. The cached staff list is available to view; use Open Admin Portal for advanced access management.',
+      ),
       _sectionHeading(
-        description: 'Manage staff access and salted offline PIN verifiers.',
-        onAdd: () => _editStaff(),
+        description: widget.standalone
+            ? 'Manage staff access and salted offline PIN verifiers.'
+            : 'Browse cached staff access and PIN status.',
+        onAdd: widget.standalone ? () => _editStaff() : null,
         addLabel: 'Add staff',
       ),
       Expanded(
@@ -1353,8 +1467,10 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
                 subtitle: Text(
                   '${member['role']} · ${member['is_active'] == false ? 'Inactive' : 'Active'} · ${_hasPin(member) ? 'PIN set' : 'No offline PIN'}',
                 ),
-                trailing: const Icon(Icons.edit_outlined),
-                onTap: () => _editStaff(member),
+                trailing: widget.standalone
+                    ? const Icon(Icons.edit_outlined)
+                    : null,
+                onTap: widget.standalone ? () => _editStaff(member) : null,
               ),
           ],
         ),
@@ -1363,24 +1479,40 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
   );
 
   Widget _settingsSection() => _BackofficeSettingsForm(
+    key: ValueKey('${_storeSettings['updated_at'] ?? ''}'),
     database: _db,
     printController: widget.printController,
     storeSettings: _storeSettings,
     receiptSettings: _receiptSettings,
     localProfile: _localProfile,
     fallbackStoreName: widget.storeName,
+    standalone: widget.standalone,
+    online: _online,
+    userRole: widget.userRole,
+    onSaveWorkspaceSettings: widget.onSaveWorkspaceSettings,
+    onReload: _load,
     onSaved: () async {
       if (!mounted) return;
       await _load();
       if (!mounted) return;
       widget.onThemeChanged('${_storeSettings['theme_seed_key'] ?? 'EMERALD'}');
-      _notify('Store and receipt settings saved.');
+      _notify('Settings saved.');
     },
   );
 
   Widget _backupSection() => ListView(
     padding: const EdgeInsets.all(20),
     children: [
+      if (!widget.standalone)
+        const Card(
+          child: ListTile(
+            leading: Icon(Icons.info_outline),
+            title: Text('Cloud backup is not available in this workspace'),
+            subtitle: Text(
+              'These tools operate on the local database only. Cloud backup and restore endpoints are not available.',
+            ),
+          ),
+        ),
       Icon(
         Icons.backup_outlined,
         size: 48,
@@ -1405,9 +1537,13 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
       ),
       const SizedBox(height: 12),
       OutlinedButton.icon(
-        onPressed: _working ? null : _restoreBackup,
+        onPressed: _working || !widget.standalone ? null : _restoreBackup,
         icon: const Icon(Icons.restore),
-        label: const Text('Restore from Backup'),
+        label: Text(
+          widget.standalone
+              ? 'Restore from Backup'
+              : 'Restore (Standalone only)',
+        ),
       ),
       if (_working) ...[
         const SizedBox(height: 16),
@@ -1443,6 +1579,12 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
       appBar: AppBar(
         title: Text(_labels[selectedIndex]),
         actions: [
+          if (widget.onOpenAdminPortal != null)
+            TextButton.icon(
+              onPressed: widget.onOpenAdminPortal,
+              icon: const Icon(Icons.open_in_browser_outlined),
+              label: const Text('Open Admin Portal'),
+            ),
           TextButton.icon(
             onPressed: () => Navigator.of(context).pop(true),
             icon: const Icon(Icons.arrow_back),
@@ -1460,7 +1602,7 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
                   child: Text(
                     widget.standalone
                         ? 'Standalone Backoffice'
-                        : 'Local Offline Backoffice',
+                        : 'Cloud Backoffice · Local Tools',
                   ),
                 ),
               ),
@@ -2577,12 +2719,18 @@ class _StockMovementDialogState extends State<_StockMovementDialog> {
 
 class _BackofficeSettingsForm extends StatefulWidget {
   const _BackofficeSettingsForm({
+    super.key,
     required this.database,
     required this.printController,
     required this.storeSettings,
     required this.receiptSettings,
     required this.localProfile,
     required this.fallbackStoreName,
+    required this.standalone,
+    required this.online,
+    required this.userRole,
+    required this.onSaveWorkspaceSettings,
+    required this.onReload,
     required this.onSaved,
   });
 
@@ -2592,6 +2740,12 @@ class _BackofficeSettingsForm extends StatefulWidget {
   final Map<String, dynamic> receiptSettings;
   final Map<String, dynamic>? localProfile;
   final String fallbackStoreName;
+  final bool standalone;
+  final bool online;
+  final String userRole;
+  final Future<void> Function(Map<String, dynamic> settings)
+  onSaveWorkspaceSettings;
+  final Future<void> Function() onReload;
   final Future<void> Function() onSaved;
 
   @override
@@ -2600,6 +2754,15 @@ class _BackofficeSettingsForm extends StatefulWidget {
 }
 
 class _BackofficeSettingsFormState extends State<_BackofficeSettingsForm> {
+  static const _storeModes = {
+    'retail': 'Retail',
+    'cafe': 'Cafe',
+    'restaurant': 'Restaurant',
+    'specialty_expiry': 'Pharmacy & Specialty',
+    'service': 'Services',
+    'weight_bulk': 'Weight & Bulk',
+  };
+
   late final TextEditingController _storeName;
   late final TextEditingController _address;
   late final TextEditingController _contact;
@@ -2616,6 +2779,7 @@ class _BackofficeSettingsFormState extends State<_BackofficeSettingsForm> {
   final TextEditingController _licenseKey = TextEditingController();
   late String _paperWidth;
   late String _taxRegime;
+  late String _storeMode;
   late String _posViewMode;
   late String _themeSeedKey;
   late bool _allowNegative;
@@ -2627,14 +2791,18 @@ class _BackofficeSettingsFormState extends State<_BackofficeSettingsForm> {
   late String _printerTransport;
   late int _printerPaperMm;
   late int _drawerKickPin;
+  late Map<String, dynamic> _paymentConfig;
   String _storeUuid = '';
   String _licenseStatus = 'FREE PLAN';
+  String _billingStatus = 'Unknown';
   String? _licensee;
   DateTime? _licenseExpiresAt;
   int _activeSkuCount = 0;
   StoreEntitlements _entitlements = const StoreEntitlements.free();
+  CloudEntitlements _cloudEntitlements = const CloudEntitlements.free();
   bool _saving = false;
   bool _activatingLicense = false;
+  bool _reloadRequired = false;
   String? _error;
   String? _licenseError;
 
@@ -2655,9 +2823,13 @@ class _BackofficeSettingsFormState extends State<_BackofficeSettingsForm> {
       text: '${receipt['receipt_contact'] ?? profile['contact_number'] ?? ''}',
     );
     _tin = TextEditingController(
-      text: '${receipt['tin'] ?? profile['tin'] ?? ''}',
+      text:
+          '${receipt['receipt_tin'] ?? receipt['tin'] ?? profile['tin'] ?? ''}',
     );
-    _header = TextEditingController(text: '${receipt['receipt_header'] ?? ''}');
+    _header = TextEditingController(
+      text:
+          '${receipt['receipt_header_note'] ?? receipt['receipt_header'] ?? ''}',
+    );
     _footer = TextEditingController(
       text: '${receipt['receipt_footer_note'] ?? ''}',
     );
@@ -2685,6 +2857,13 @@ class _BackofficeSettingsFormState extends State<_BackofficeSettingsForm> {
       text: '${store['receipt_footer_text'] ?? 'Thank you for your purchase!'}',
     );
     _paperWidth = '${receipt['receipt_paper_width'] ?? '58mm'}';
+    final storeMode =
+        '${receipt['store_mode'] ?? store['store_mode'] ?? 'retail'}';
+    _storeMode = _storeModes.containsKey(storeMode) ? storeMode : 'retail';
+    final paymentConfig = store['payment_config'];
+    _paymentConfig = paymentConfig is Map
+        ? Map<String, dynamic>.from(paymentConfig)
+        : <String, dynamic>{};
     _allowNegative = store['allow_negative_stock'] != false;
     _requireVoidPin = store['require_pin_for_line_void'] == true;
     _loyaltyEnabled = store['loyalty_enabled'] == true;
@@ -2708,6 +2887,24 @@ class _BackofficeSettingsFormState extends State<_BackofficeSettingsForm> {
 
   Future<void> _loadLicenseState() async {
     try {
+      if (!await widget.database.isStandaloneMode()) {
+        final cloudEntitlements = await widget.database.cloudEntitlements();
+        final subscription = await widget.database.appData('subscription');
+        final products = await widget.database.products();
+        if (!mounted) return;
+        setState(() {
+          _cloudEntitlements = cloudEntitlements;
+          _billingStatus = '${subscription?['status'] ?? 'Unknown'}';
+          _licenseStatus = '${cloudEntitlements.planName} plan';
+          _activeSkuCount = products
+              .where((product) => product['is_active'] != false)
+              .length;
+          _licensee = null;
+          _licenseExpiresAt = null;
+          _licenseError = null;
+        });
+        return;
+      }
       final storeUuid = await widget.database.storeUuid();
       final identity = await widget.database.licenseIdentity();
       final entitlements = await widget.database.currentEntitlements();
@@ -2830,7 +3027,151 @@ class _BackofficeSettingsFormState extends State<_BackofficeSettingsForm> {
     super.dispose();
   }
 
-  Future<void> _save() async {
+  bool get _isOwner => widget.standalone || widget.userRole == 'tenant_admin';
+
+  bool get _hasProEntitlements =>
+      widget.standalone ? _entitlements.isPro : _cloudEntitlements.isPremium;
+
+  bool get _canUploadBranding => widget.standalone
+      ? _entitlements.canUploadBranding
+      : _cloudEntitlements.hasFeature('premium_themes');
+
+  bool get _canEditWorkspace => widget.standalone || widget.online;
+
+  Widget _roleRestrictedWorkspaceEditor(Widget child) => AbsorbPointer(
+    absorbing: !_isOwner,
+    child: Opacity(opacity: _isOwner ? 1 : 0.55, child: child),
+  );
+
+  bool _paymentMethodEnabled(String method) {
+    final value = _paymentConfig[method];
+    return value is Map ? value['enabled'] == true : method == 'cash';
+  }
+
+  Future<void> _saveDeviceSettings() async {
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await widget.database.saveDeviceSettings(
+        settings: {
+          'pos_view_mode': _posViewMode,
+          'theme_seed_key': _themeSeedKey,
+          'show_product_images': _showProductImages,
+          'printer_enabled': _printerEnabled,
+          'printer_transport': _printerTransport,
+          'printer_target': _printerTarget.text.trim(),
+          'printer_paper_mm': _printerPaperMm,
+          'open_drawer_on_cash': _openDrawerOnCash,
+          'drawer_kick_pin': _drawerKickPin,
+          'receipt_footer_text': _printerFooter.text,
+        },
+      );
+      if (!mounted) return;
+      await widget.onSaved();
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _error = 'Device settings could not be saved: $error');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _saveWorkspaceSettings() async {
+    if (!_canEditWorkspace) {
+      setState(() {
+        _error = 'Workspace settings require an active internet connection.';
+      });
+      return;
+    }
+
+    final data = <String, dynamic>{
+      'updated_at': widget.storeSettings['updated_at'],
+      if (_isOwner) ...{
+        'store_name': _storeName.text.trim(),
+        'store_address': _address.text.trim(),
+        'contact_number': _contact.text.trim(),
+        'store_mode': _storeMode,
+        'receipt_footer': _footer.text.trim(),
+        'receipt_header_note': _header.text.trim(),
+        'receipt_address': _address.text.trim(),
+        'receipt_contact': _contact.text.trim(),
+        'receipt_tin': _tin.text.trim(),
+        'receipt_footer_note': _footer.text.trim(),
+        'receipt_paper_width': _paperWidth,
+        'payment_config': {
+          for (final method in const ['cash', 'gcash', 'maya', 'bank_transfer'])
+            method: {'enabled': _paymentMethodEnabled(method)},
+        },
+        'vat_registered': _taxRegime == 'VAT_REGISTERED',
+        'vat_rate': double.tryParse(_vatRate.text) ?? 12,
+      },
+      'allow_negative_stock': _allowNegative,
+      'require_pin_for_line_void': _requireVoidPin,
+    };
+
+    final workspaceVatRate = double.tryParse(_vatRate.text);
+    if (_isOwner &&
+        (_storeName.text.trim().isEmpty ||
+            workspaceVatRate == null ||
+            !workspaceVatRate.isFinite ||
+            workspaceVatRate < 0 ||
+            workspaceVatRate > 100 ||
+            (_taxRegime == 'VAT_REGISTERED' && workspaceVatRate == 0))) {
+      setState(() => _error = 'Enter a store name and valid VAT rate.');
+      return;
+    }
+
+    setState(() {
+      _saving = true;
+      _error = null;
+      _reloadRequired = false;
+    });
+    try {
+      await widget.onSaveWorkspaceSettings(data);
+      if (!mounted) return;
+      await widget.onSaved();
+    } on DioException catch (error) {
+      if (!mounted) return;
+      final isConflict = error.response?.statusCode == 409;
+      setState(() {
+        _reloadRequired = isConflict;
+        _error = isConflict
+            ? 'Workspace settings changed on the server. Reload the latest values before trying again.'
+            : _serverErrorMessage(error);
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _error = 'Workspace settings could not be saved: $error');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  String _serverErrorMessage(DioException error) {
+    final response = error.response?.data;
+    if (response is Map) {
+      final errors = response['errors'];
+      if (errors is Map) {
+        final messages = errors.values
+            .whereType<List>()
+            .expand((messages) => messages)
+            .whereType<String>()
+            .toList();
+        if (messages.isNotEmpty) return messages.join(' ');
+      }
+      if (response['message'] is String) return response['message'] as String;
+    }
+    return 'Workspace settings could not be saved. Check your connection and try again.';
+  }
+
+  Future<void> _reloadWorkspaceSettings() async {
+    await widget.onReload();
+    if (mounted) setState(() => _reloadRequired = false);
+  }
+
+  Future<void> _saveStandaloneSettings() async {
     final rate = double.tryParse(_vatRate.text);
     final threshold = double.tryParse(_discountPinThreshold.text);
     final loyaltySpend = double.tryParse(_loyaltySpend.text);
@@ -2899,8 +3240,13 @@ class _BackofficeSettingsFormState extends State<_BackofficeSettingsForm> {
         'tax_regime': _taxRegime,
         'vat_registered': _taxRegime == 'VAT_REGISTERED',
         'vat_rate': rate,
+        'store_mode': _storeMode,
         'manual_discount_pin_threshold': threshold,
         'loyalty_enabled': _loyaltyEnabled,
+        'payment_config': {
+          for (final method in const ['cash', 'gcash', 'maya', 'bank_transfer'])
+            method: {'enabled': _paymentMethodEnabled(method)},
+        },
         'loyalty_spend_centavos_per_point': (loyaltySpend * 100).round(),
         'loyalty_redeem_centavos_per_point': (loyaltyRedeemValue * 100).round(),
         'pos_view_mode': _posViewMode,
@@ -2930,7 +3276,7 @@ class _BackofficeSettingsFormState extends State<_BackofficeSettingsForm> {
   }
 
   Future<void> _pickBrandingImage(String imageKey) async {
-    if (!_entitlements.canUploadBranding) {
+    if (!_canUploadBranding) {
       await showDialog<void>(
         context: context,
         builder: (context) => AlertDialog(
@@ -2968,7 +3314,7 @@ class _BackofficeSettingsFormState extends State<_BackofficeSettingsForm> {
   }
 
   Future<void> _clearBrandingImage(String imageKey) async {
-    if (!_entitlements.canUploadBranding) {
+    if (!_canUploadBranding) {
       if (!mounted) return;
       setState(() {
         _error = 'Upgrade to CA-POS Pro to manage custom store branding. Existing images are retained.';
@@ -3034,28 +3380,95 @@ class _BackofficeSettingsFormState extends State<_BackofficeSettingsForm> {
   Widget build(BuildContext context) => ListView(
     padding: const EdgeInsets.fromLTRB(20, 20, 20, 24),
     children: [
-      Text('Store identity', style: Theme.of(context).textTheme.titleLarge),
-      const SizedBox(height: 8),
-      TextField(
-        controller: _storeName,
-        decoration: const InputDecoration(labelText: 'Store name'),
+      Text(
+        widget.standalone
+            ? 'Store settings'
+            : 'Workspace settings · affects all branches',
+        style: Theme.of(context).textTheme.titleLarge,
       ),
-      const SizedBox(height: 8),
-      TextField(
-        controller: _address,
-        decoration: const InputDecoration(labelText: 'Address'),
+      if (!widget.standalone && !widget.online) ...[
+        const SizedBox(height: 8),
+        const Card(
+          child: ListTile(
+            leading: Icon(Icons.cloud_off_outlined),
+            title: Text('Cloud settings are offline'),
+            subtitle: Text(
+              'You can review and edit these forms, but Store Details, Receipt, Payment, Business POS Mode, and shared POS controls will not be saved until you reconnect. Device and hardware preferences can still be saved locally.',
+            ),
+          ),
+        ),
+      ],
+      if (!widget.standalone && !_isOwner) ...[
+        const SizedBox(height: 8),
+        const Text(
+          'Managers can change negative-stock and line-void PIN controls. Other cloud workspace fields are shown for reference and require a tenant admin to save.',
+        ),
+      ],
+      _roleRestrictedWorkspaceEditor(
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'Store identity',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _storeName,
+              decoration: const InputDecoration(labelText: 'Store name'),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _address,
+              decoration: const InputDecoration(labelText: 'Address'),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _contact,
+              keyboardType: TextInputType.phone,
+              decoration: const InputDecoration(labelText: 'Contact number'),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _tin,
+              decoration: const InputDecoration(labelText: 'TIN (optional)'),
+            ),
+            const SizedBox(height: 8),
+            DropdownButtonFormField<String>(
+              initialValue: _storeMode,
+              decoration: const InputDecoration(labelText: 'Business POS mode'),
+              items: [
+                for (final entry in _storeModes.entries)
+                  DropdownMenuItem(value: entry.key, child: Text(entry.value)),
+              ],
+              onChanged: (value) {
+                if (value != null) setState(() => _storeMode = value);
+              },
+            ),
+            const SizedBox(height: 18),
+            Text(
+              'Payment methods',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            for (final method in const [
+              ('cash', 'Cash'),
+              ('gcash', 'GCash'),
+              ('maya', 'Maya'),
+              ('bank_transfer', 'Bank transfer'),
+            ])
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(method.$2),
+                value: _paymentMethodEnabled(method.$1),
+                onChanged: (value) => setState(() {
+                  _paymentConfig[method.$1] = {'enabled': value};
+                }),
+              ),
+          ],
+        ),
       ),
-      const SizedBox(height: 8),
-      TextField(
-        controller: _contact,
-        keyboardType: TextInputType.phone,
-        decoration: const InputDecoration(labelText: 'Contact number'),
-      ),
-      const SizedBox(height: 8),
-      TextField(
-        controller: _tin,
-        decoration: const InputDecoration(labelText: 'TIN (optional)'),
-      ),
+      const SizedBox(height: 18),
+      Text('This device', style: Theme.of(context).textTheme.titleLarge),
       const SizedBox(height: 18),
       Text('License & Plan', style: Theme.of(context).textTheme.titleLarge),
       const SizedBox(height: 8),
@@ -3067,91 +3480,102 @@ class _BackofficeSettingsFormState extends State<_BackofficeSettingsForm> {
             children: [
               Chip(
                 label: Text(_licenseStatus),
-                backgroundColor: _entitlements.isPro
+                backgroundColor: _hasProEntitlements
                     ? AppColors.successSoft
                     : AppColors.surface,
               ),
-              const SizedBox(height: 8),
-              const Text('Store ID'),
-              SelectableText(
-                _storeUuid,
-                style: const TextStyle(fontFamily: 'monospace'),
-              ),
-              const SizedBox(height: 8),
-              OutlinedButton.icon(
-                onPressed: _storeUuid.isEmpty
-                    ? null
-                    : () async {
-                        final messenger = ScaffoldMessenger.of(context);
-                        await Clipboard.setData(
-                          ClipboardData(text: _storeUuid),
-                        );
-                        if (!mounted) return;
-                        messenger.showSnackBar(
-                          const SnackBar(content: Text('Store ID copied')),
-                        );
-                      },
-                icon: const Icon(Icons.copy),
-                label: const Text('Copy Store ID'),
-              ),
-              if (_licensee != null) Text('Licensee: $_licensee'),
-              Text(
-                _licenseExpiresAt == null
-                    ? (_entitlements.isPro
-                          ? 'Expiration: Lifetime'
-                          : 'No active license')
-                    : 'Expires: ${_licenseExpiresAt!.toLocal()}',
-              ),
-              Text(
-                _entitlements.isPro
-                    ? '$_activeSkuCount SKUs (Unlimited)'
-                    : '$_activeSkuCount / ${StoreEntitlements.freeActiveSkuLimit} SKUs',
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: _licenseKey,
-                maxLines: 3,
-                onChanged: (_) {
-                  if (_licenseError != null) {
-                    setState(() => _licenseError = null);
-                  }
-                },
-                decoration: const InputDecoration(
-                  labelText: 'License Key',
-                  hintText: 'CAPOS1...',
+              if (!widget.standalone) ...[
+                const SizedBox(height: 8),
+                Text('Billing status: ${_billingStatus.toUpperCase()}'),
+                Text(
+                  'Enabled modules: ${_cloudEntitlements.enabledModules.join(', ')}',
                 ),
-              ),
-              if (_licenseError != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 8),
-                  child: Text(
-                    _licenseError!,
-                    style: const TextStyle(color: AppColors.danger),
+                Text(
+                  'Available modules: ${_cloudEntitlements.availableModules.join(', ')}',
+                ),
+              ] else ...[
+                const SizedBox(height: 8),
+                const Text('Store ID'),
+                SelectableText(
+                  _storeUuid,
+                  style: const TextStyle(fontFamily: 'monospace'),
+                ),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: _storeUuid.isEmpty
+                      ? null
+                      : () async {
+                          final messenger = ScaffoldMessenger.of(context);
+                          await Clipboard.setData(
+                            ClipboardData(text: _storeUuid),
+                          );
+                          if (!mounted) return;
+                          messenger.showSnackBar(
+                            const SnackBar(content: Text('Store ID copied')),
+                          );
+                        },
+                  icon: const Icon(Icons.copy),
+                  label: const Text('Copy Store ID'),
+                ),
+                if (_licensee != null) Text('Licensee: $_licensee'),
+                Text(
+                  _licenseExpiresAt == null
+                      ? (_entitlements.isPro
+                            ? 'Expiration: Lifetime'
+                            : 'No active license')
+                      : 'Expires: ${_licenseExpiresAt!.toLocal()}',
+                ),
+                Text(
+                  _entitlements.isPro
+                      ? '$_activeSkuCount SKUs (Unlimited)'
+                      : '$_activeSkuCount / ${StoreEntitlements.freeActiveSkuLimit} SKUs',
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _licenseKey,
+                  maxLines: 3,
+                  onChanged: (_) {
+                    if (_licenseError != null) {
+                      setState(() => _licenseError = null);
+                    }
+                  },
+                  decoration: const InputDecoration(
+                    labelText: 'License Key',
+                    hintText: 'CAPOS1...',
                   ),
                 ),
-              const SizedBox(height: 8),
-              FilledButton(
-                onPressed: _activatingLicense ? null : _activateLicense,
-                child: _activatingLicense
-                    ? const Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          ),
-                          SizedBox(width: 10),
-                          Text('Activating...'),
-                        ],
-                      )
-                    : const Text('Activate License'),
-              ),
-              if (_entitlements.isPro)
-                TextButton(
-                  onPressed: _removeLicense,
-                  child: const Text('Remove License'),
+                if (_licenseError != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Text(
+                      _licenseError!,
+                      style: const TextStyle(color: AppColors.danger),
+                    ),
+                  ),
+                const SizedBox(height: 8),
+                FilledButton(
+                  onPressed: _activatingLicense ? null : _activateLicense,
+                  child: _activatingLicense
+                      ? const Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                            SizedBox(width: 10),
+                            Text('Activating...'),
+                          ],
+                        )
+                      : const Text('Activate License'),
                 ),
+                if (_entitlements.isPro)
+                  TextButton(
+                    onPressed: _removeLicense,
+                    child: const Text('Remove License'),
+                  ),
+              ],
             ],
           ),
         ),
@@ -3232,7 +3656,7 @@ class _BackofficeSettingsFormState extends State<_BackofficeSettingsForm> {
         'Printer & Cash Drawer',
         style: Theme.of(context).textTheme.titleLarge,
       ),
-      if (!_entitlements.isPro)
+      if (!_hasProEntitlements)
         const Padding(
           padding: EdgeInsets.only(top: 6),
           child: Text(
@@ -3350,134 +3774,197 @@ class _BackofficeSettingsFormState extends State<_BackofficeSettingsForm> {
             widget.printController.sendDrawerKick(_currentPrinterSettings),
       ),
       const SizedBox(height: 18),
-      Text('POS rules', style: Theme.of(context).textTheme.titleLarge),
-      const SizedBox(height: 8),
-      SwitchListTile(
-        contentPadding: EdgeInsets.zero,
-        title: const Text('Allow negative stock'),
-        value: _allowNegative,
-        onChanged: (value) => setState(() => _allowNegative = value),
-      ),
-      SwitchListTile(
-        contentPadding: EdgeInsets.zero,
-        title: const Text('Require Owner / Manager PIN for line voids'),
-        value: _requireVoidPin,
-        onChanged: (value) => setState(() => _requireVoidPin = value),
-      ),
-      DropdownButtonFormField<String>(
-        initialValue: _taxRegime,
-        decoration: const InputDecoration(labelText: 'Business tax regime'),
-        items: const [
-          DropdownMenuItem(
-            value: 'VAT_REGISTERED',
-            child: Text('VAT Registered'),
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text('POS controls', style: Theme.of(context).textTheme.titleLarge),
+          const SizedBox(height: 8),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Allow negative stock'),
+            value: _allowNegative,
+            onChanged: (value) => setState(() => _allowNegative = value),
           ),
-          DropdownMenuItem(value: 'NON_VAT', child: Text('Non-VAT')),
-          DropdownMenuItem(
-            value: 'PERCENTAGE_TAX',
-            child: Text('Percentage Tax'),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Require Owner / Manager PIN for line voids'),
+            value: _requireVoidPin,
+            onChanged: (value) => setState(() => _requireVoidPin = value),
+          ),
+          _roleRestrictedWorkspaceEditor(
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const SizedBox(height: 8),
+                DropdownButtonFormField<String>(
+                  initialValue: _taxRegime == 'VAT_REGISTERED'
+                      ? 'VAT_REGISTERED'
+                      : 'NON_VAT',
+                  decoration: const InputDecoration(
+                    labelText: 'Business tax regime',
+                  ),
+                  items: const [
+                    DropdownMenuItem(
+                      value: 'VAT_REGISTERED',
+                      child: Text('VAT Registered'),
+                    ),
+                    DropdownMenuItem(value: 'NON_VAT', child: Text('Non-VAT')),
+                  ],
+                  onChanged: (value) {
+                    if (value != null) setState(() => _taxRegime = value);
+                  },
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  _taxRegime == 'VAT_REGISTERED'
+                      ? 'VAT is extracted from VAT-inclusive item prices. Eligible SC/PWD items are VAT-exempt and discounted.'
+                      : 'No VAT is added to receipt totals.',
+                  style: const TextStyle(color: AppColors.inkSecondary),
+                ),
+                if (_taxRegime == 'VAT_REGISTERED') ...[
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: _vatRate,
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                    decoration: const InputDecoration(
+                      labelText: 'VAT rate (0–100)',
+                    ),
+                  ),
+                ],
+              ],
+            ),
           ),
         ],
-        onChanged: (value) {
-          if (value != null) setState(() => _taxRegime = value);
-        },
       ),
-      const SizedBox(height: 6),
-      Text(
-        _taxRegime == 'PERCENTAGE_TAX'
-            ? 'Percentage Tax is a business-level filing regime. It does not add a customer-facing tax line to receipts; reporting treatment should be reviewed with your accountant.'
-            : _taxRegime == 'VAT_REGISTERED'
-            ? 'VAT is extracted from VAT-inclusive item prices. Eligible SC/PWD items are VAT-exempt and discounted.'
-            : 'No VAT is added to receipt totals.',
-        style: const TextStyle(color: AppColors.inkSecondary),
-      ),
-      if (_taxRegime == 'VAT_REGISTERED') ...[
+      if (widget.standalone) ...[
         const SizedBox(height: 8),
         TextField(
-          controller: _vatRate,
+          controller: _discountPinThreshold,
           keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          decoration: const InputDecoration(labelText: 'VAT rate (0–100)'),
+          decoration: const InputDecoration(
+            labelText: 'Manual discount PIN threshold (₱)',
+            helperText: 'Owner/Manager PIN is required above this discount amount. Set 0 to require a PIN for every manual discount.',
+          ),
+        ),
+        const SizedBox(height: 18),
+        Text('Points loyalty', style: Theme.of(context).textTheme.titleLarge),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Enable points loyalty'),
+          value: _loyaltyEnabled,
+          onChanged: (value) => setState(() => _loyaltyEnabled = value),
+        ),
+        TextField(
+          controller: _loyaltySpend,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: const InputDecoration(
+            labelText: 'Spend (₱) to earn 1 point',
+          ),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _loyaltyRedeemValue,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: const InputDecoration(
+            labelText: 'Redemption value per point (₱)',
+          ),
         ),
       ],
-      const SizedBox(height: 8),
-      TextField(
-        controller: _discountPinThreshold,
-        keyboardType: const TextInputType.numberWithOptions(decimal: true),
-        decoration: const InputDecoration(
-          labelText: 'Manual discount PIN threshold (₱)',
-          helperText: 'Owner/Manager PIN is required above this discount amount. Set 0 to require a PIN for every manual discount.',
-        ),
-      ),
       const SizedBox(height: 18),
-      Text('Points loyalty', style: Theme.of(context).textTheme.titleLarge),
-      SwitchListTile(
-        contentPadding: EdgeInsets.zero,
-        title: const Text('Enable points loyalty'),
-        value: _loyaltyEnabled,
-        onChanged: (value) => setState(() => _loyaltyEnabled = value),
-      ),
-      TextField(
-        controller: _loyaltySpend,
-        keyboardType: const TextInputType.numberWithOptions(decimal: true),
-        decoration: const InputDecoration(
-          labelText: 'Spend (₱) to earn 1 point',
+      _roleRestrictedWorkspaceEditor(
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'Receipt rules',
+              style: Theme.of(context).textTheme.titleLarge,
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _header,
+              maxLines: 2,
+              decoration: const InputDecoration(
+                labelText: 'Receipt header line(s)',
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _footer,
+              maxLines: 2,
+              decoration: const InputDecoration(
+                labelText: 'Receipt footer message',
+              ),
+            ),
+            if (widget.standalone) ...[
+              const SizedBox(height: 8),
+              TextField(
+                controller: _prefix,
+                decoration: const InputDecoration(
+                  labelText: 'Receipt number prefix',
+                ),
+              ),
+            ],
+            const SizedBox(height: 8),
+            DropdownButtonFormField<String>(
+              initialValue: _paperWidth,
+              decoration: const InputDecoration(
+                labelText: 'Default paper width',
+              ),
+              items: const [
+                DropdownMenuItem(value: '58mm', child: Text('58mm')),
+                DropdownMenuItem(value: '80mm', child: Text('80mm')),
+              ],
+              onChanged: (value) {
+                if (value != null) setState(() => _paperWidth = value);
+              },
+            ),
+          ],
         ),
-      ),
-      const SizedBox(height: 8),
-      TextField(
-        controller: _loyaltyRedeemValue,
-        keyboardType: const TextInputType.numberWithOptions(decimal: true),
-        decoration: const InputDecoration(
-          labelText: 'Redemption value per point (₱)',
-        ),
-      ),
-      const SizedBox(height: 18),
-      Text('Receipt layout', style: Theme.of(context).textTheme.titleLarge),
-      const SizedBox(height: 8),
-      TextField(
-        controller: _header,
-        maxLines: 2,
-        decoration: const InputDecoration(labelText: 'Receipt header line(s)'),
-      ),
-      const SizedBox(height: 8),
-      TextField(
-        controller: _footer,
-        maxLines: 2,
-        decoration: const InputDecoration(labelText: 'Receipt footer message'),
-      ),
-      const SizedBox(height: 8),
-      TextField(
-        controller: _prefix,
-        decoration: const InputDecoration(labelText: 'Receipt number prefix'),
-      ),
-      const SizedBox(height: 8),
-      DropdownButtonFormField<String>(
-        initialValue: _paperWidth,
-        decoration: const InputDecoration(labelText: 'Default paper width'),
-        items: const [
-          DropdownMenuItem(value: '58mm', child: Text('58mm')),
-          DropdownMenuItem(value: '80mm', child: Text('80mm')),
-        ],
-        onChanged: (value) {
-          if (value != null) setState(() => _paperWidth = value);
-        },
       ),
       if (_error != null)
         Padding(
           padding: const EdgeInsets.only(top: 12),
           child: Text(_error!, style: const TextStyle(color: AppColors.danger)),
         ),
+      if (_reloadRequired)
+        TextButton.icon(
+          onPressed: _reloadWorkspaceSettings,
+          icon: const Icon(Icons.refresh),
+          label: const Text('Reload latest workspace settings'),
+        ),
       const SizedBox(height: 16),
-      FilledButton(
-        onPressed: _saving ? null : _save,
-        child: _saving
-            ? const SizedBox(
-                width: 20,
-                height: 20,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              )
-            : const Text('Save settings'),
-      ),
+      if (widget.standalone)
+        FilledButton(
+          onPressed: _saving ? null : _saveStandaloneSettings,
+          child: _saving
+              ? const SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Text('Save settings'),
+        )
+      else ...[
+        FilledButton(
+          onPressed: _saving || !_canEditWorkspace
+              ? null
+              : _saveWorkspaceSettings,
+          child: _saving
+              ? const SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Text('Save workspace settings'),
+        ),
+        const SizedBox(height: 8),
+        OutlinedButton(
+          onPressed: _saving ? null : _saveDeviceSettings,
+          child: const Text('Save this device'),
+        ),
+      ],
     ],
   );
 }

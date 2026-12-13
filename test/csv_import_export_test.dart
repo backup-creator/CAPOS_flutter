@@ -327,6 +327,10 @@ Future<void> _activateTestPro(
   SimpleKeyPair keyPair,
 ) async {
   final storeUuid = await database.storeUuid();
+  await database.saveLocalStoreProfile({
+    'store_uuid': storeUuid,
+    'store_name': 'CSV test',
+  });
   final payload = base64UrlEncode(
     utf8.encode(
       jsonEncode({

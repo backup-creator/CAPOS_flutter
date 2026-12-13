@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 
 import '../models/remote_store.dart';
 import '../models/offline_sale.dart';
@@ -17,6 +19,9 @@ abstract interface class PosRemoteDataSource {
     required String deviceName,
   });
   Future<Map<String, dynamic>> bootstrap({String? storeUuid});
+  Future<Map<String, dynamic>> patchStoreSettings(
+    Map<String, dynamic> settings,
+  );
   Future<String?> selectedStoreUuid();
   Future<List<AuthorizedRemoteStore>> authorizedStores();
   Future<void> saveAuthorizedStores(List<AuthorizedRemoteStore> stores);
@@ -39,6 +44,7 @@ abstract interface class PosRemoteDataSource {
   Future<Map<String, dynamic>> syncLoyaltyPoints(
     List<Map<String, dynamic>> transactions,
   );
+  Stream<void> get authenticationExpired;
 }
 
 class MobileApi implements PosRemoteDataSource {
@@ -47,6 +53,8 @@ class MobileApi implements PosRemoteDataSource {
     Dio? dio,
     Future<String?> Function()? selectedStoreUuidReader,
     Future<String?> Function()? tokenReader,
+    Future<void> Function()? invalidTokenClearer,
+    this._authorizedStoresWriter,
   }) : dio =
            dio ??
            Dio(
@@ -63,13 +71,15 @@ class MobileApi implements PosRemoteDataSource {
        _selectedStoreUuidReader =
            selectedStoreUuidReader ??
            (() => storage.read(key: selectedStoreUuidKey)),
-       _tokenReader =
-           tokenReader ?? (() => storage.read(key: 'sanctum_token')) {
+       _tokenReader = tokenReader ?? (() => storage.read(key: 'sanctum_token')),
+       _invalidTokenClearer =
+           invalidTokenClearer ?? (() => storage.delete(key: 'sanctum_token')) {
     this.dio.interceptors.add(
       InterceptorsWrapper(
         onRequest: (options, handler) async {
           final token = await _tokenReader();
-          if (token != null && token.isNotEmpty) {
+          final isLoginRoute = options.path.endsWith('/auth/login');
+          if (!isLoginRoute && token != null && token.isNotEmpty) {
             options.headers['Authorization'] = 'Bearer $token';
           }
           final isStampCustomerRoute = options.path.endsWith(
@@ -78,9 +88,7 @@ class MobileApi implements PosRemoteDataSource {
           final embedsStorePerItem =
               options.path.endsWith('/refunds/sync') ||
               options.path.endsWith('/drawer/petty-cash/sync');
-          if (options.path != 'api/v1/mobile/auth/login' &&
-              !isStampCustomerRoute &&
-              !embedsStorePerItem) {
+          if (!isLoginRoute && !isStampCustomerRoute && !embedsStorePerItem) {
             final storeUuid =
                 options.queryParameters['store_uuid']?.toString() ??
                 await _selectedStoreUuidReader();
@@ -97,7 +105,11 @@ class MobileApi implements PosRemoteDataSource {
           handler.next(options);
         },
         onError: (error, handler) async {
-          if (_isInvalidStoreUuidResponse(error)) {
+          if (_isAuthenticationExpired(error)) {
+            error.requestOptions.extra['authenticationExpired'] = true;
+            await _invalidTokenClearer();
+            _authenticationExpiredController.add(null);
+          } else if (_isInvalidStoreUuidResponse(error)) {
             await clearSelectedStore();
             error.requestOptions.extra['storeSelectionRequired'] = true;
           }
@@ -109,7 +121,12 @@ class MobileApi implements PosRemoteDataSource {
 
   static const selectedStoreUuidKey = 'remote_store_uuid';
   static const authorizedStoresKey = 'remote_authorized_stores';
-  static const defaultBaseUrl = 'http://10.0.2.2:8000';
+  static const productionBaseUrl = 'https://candera.site';
+  static const localDevelopmentBaseUrl = 'http://10.0.2.2:8000';
+  static const defaultBaseUrl = String.fromEnvironment(
+    'API_BASE_URL',
+    defaultValue: kReleaseMode ? productionBaseUrl : localDevelopmentBaseUrl,
+  );
   static const adminTargets = {
     '/dashboard',
     '/products',
@@ -122,6 +139,14 @@ class MobileApi implements PosRemoteDataSource {
   final Dio dio;
   final Future<String?> Function() _selectedStoreUuidReader;
   final Future<String?> Function() _tokenReader;
+  final Future<void> Function() _invalidTokenClearer;
+  final Future<void> Function(List<AuthorizedRemoteStore>)?
+  _authorizedStoresWriter;
+  final _authenticationExpiredController = StreamController<void>.broadcast();
+
+  @override
+  Stream<void> get authenticationExpired =>
+      _authenticationExpiredController.stream;
 
   @override
   Uri get serverOrigin {
@@ -135,19 +160,41 @@ class MobileApi implements PosRemoteDataSource {
 
   @override
   Future<void> configureBaseUrl(String value) async {
+    final normalized = normalizeBaseUrl(value);
+    dio.options.baseUrl = '$normalized/';
+    await storage.write(key: 'server_url', value: normalized);
+  }
+
+  static String normalizeBaseUrl(String value) {
     final uri = Uri.tryParse(value.trim());
     if (uri == null ||
         !uri.hasScheme ||
         uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasQuery ||
+        uri.hasFragment ||
         (uri.scheme != 'http' && uri.scheme != 'https')) {
       throw const FormatException(
         'Enter a valid http:// or https:// server URL.',
       );
     }
-    final normalized = value.trim().replaceFirst(RegExp(r'/+$'), '');
-    dio.options.baseUrl = '$normalized/';
-    await storage.write(key: 'server_url', value: normalized);
+    if (kReleaseMode && uri.scheme != 'https') {
+      throw const FormatException(
+        'Production builds require an HTTPS server URL.',
+      );
+    }
+    var path = uri.path.replaceFirst(RegExp(r'/+$'), '');
+    if (RegExp(r'/api$', caseSensitive: false).hasMatch(path)) {
+      path = path.substring(0, path.length - '/api'.length);
+    }
+    path = path.replaceFirst(RegExp(r'/+$'), '');
+    return uri.replace(path: path).toString().replaceFirst(RegExp(r'/+$'), '');
   }
+
+  static bool _isAuthenticationExpired(DioException error) =>
+      error.response?.statusCode == 401 || error.response?.statusCode == 419;
+
+  void dispose() => _authenticationExpiredController.close();
 
   @override
   Future<Map<String, dynamic>> login({
@@ -168,9 +215,34 @@ class MobileApi implements PosRemoteDataSource {
     if (selected == null || selected.isEmpty) {
       throw StateError('Select an authorized store before loading POS data.');
     }
-    return (await dio.get<Map<String, dynamic>>(
+    final response = (await dio.get<Map<String, dynamic>>(
       'api/v1/mobile/bootstrap',
       queryParameters: {'store_uuid': selected},
+    )).data!;
+    final stores = authorizedStoresFromLogin(response);
+    final writer = _authorizedStoresWriter;
+    if (writer == null) {
+      await saveAuthorizedStores(stores);
+    } else {
+      await writer(stores);
+    }
+    return response;
+  }
+
+  @override
+  Future<Map<String, dynamic>> patchStoreSettings(
+    Map<String, dynamic> settings,
+  ) async {
+    final storeUuid = await selectedStoreUuid();
+    if (storeUuid == null || storeUuid.isEmpty) {
+      throw StateError(
+        'Select an authorized store before saving workspace settings.',
+      );
+    }
+
+    return (await dio.patch<Map<String, dynamic>>(
+      'api/v1/mobile/store-settings',
+      data: {...settings, 'store_uuid': storeUuid},
     )).data!;
   }
 
@@ -329,7 +401,15 @@ class MobileApi implements PosRemoteDataSource {
       'sales/sync',
       data: {
         'store_uuid': storeUuid,
-        'sales': sales.map(sanitizeSalePayload).toList(),
+        'sales': sales.map((sale) {
+          final saleStoreUuid = sale['store_uuid']?.toString().trim();
+          return {
+            ...sanitizeSalePayload(sale),
+            'store_uuid': saleStoreUuid == null || saleStoreUuid.isEmpty
+                ? storeUuid
+                : saleStoreUuid,
+          };
+        }).toList(),
       },
     );
   }

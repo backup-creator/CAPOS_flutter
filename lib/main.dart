@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:dio/dio.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -48,11 +50,35 @@ class _SessionGateState extends ConsumerState<_SessionGate> {
   bool _storePickerRequired = false;
   List<AuthorizedRemoteStore> _authorizedStores = [];
   String? _storePickerNotice;
+  StreamSubscription<void>? _authenticationSubscription;
 
   @override
   void initState() {
     super.initState();
+    _authenticationSubscription = ref
+        .read(posRemoteDataSourceProvider)
+        .authenticationExpired
+        .listen((_) => _onAuthenticationExpired());
     _restoreSession();
+  }
+
+  @override
+  void dispose() {
+    _authenticationSubscription?.cancel();
+    super.dispose();
+  }
+
+  void _onAuthenticationExpired() {
+    if (!mounted) return;
+    setState(() {
+      _authenticated = false;
+      _checkingSession = false;
+      _localProfile = null;
+      _restoreError = null;
+      _storePickerRequired = false;
+      _storePickerNotice = null;
+      _logoutWarning = 'Your session expired. Please sign in again.';
+    });
   }
 
   Future<void> _restoreSession() async {
@@ -98,6 +124,10 @@ class _SessionGateState extends ConsumerState<_SessionGate> {
               storeUuid: selectedStoreUuid,
             );
           } on DioException catch (error) {
+            if (error.requestOptions.extra['authenticationExpired'] == true) {
+              _onAuthenticationExpired();
+              return;
+            }
             if (error.requestOptions.extra['storeSelectionRequired'] == true) {
               sessionExists = false;
               if (!mounted) return;
@@ -157,12 +187,20 @@ class _SessionGateState extends ConsumerState<_SessionGate> {
       });
     } on DioException catch (error) {
       if (!mounted) return;
+      if (error.requestOptions.extra['authenticationExpired'] == true) {
+        _onAuthenticationExpired();
+        return;
+      }
       setState(() {
         _checkingSession = false;
-        _storePickerRequired = true;
-        _storePickerNotice = error.response?.statusCode == 422
-            ? 'That store is no longer authorized. Select a valid store.'
-            : 'Could not load the selected store: ${error.message}';
+        _storePickerRequired =
+            error.requestOptions.extra['storeSelectionRequired'] == true;
+        if (_storePickerRequired) {
+          _storePickerNotice =
+              'That store is no longer authorized. Select a valid store.';
+        } else {
+          _restoreError = 'Could not load the selected store: ${error.message}';
+        }
       });
     } catch (error) {
       if (!mounted) return;

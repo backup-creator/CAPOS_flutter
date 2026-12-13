@@ -4,6 +4,63 @@ This contract describes the mobile API currently implemented by the Laravel
 backend. It is intended for clients that need to authenticate, bootstrap
 offline POS data, manage shifts and business days, and synchronize sales.
 
+## Current cross-repository contract
+
+The following live response fields supersede older examples later in this
+document. `POST /api/v1/mobile/auth/login`, `GET /api/v1/mobile/auth/me`, and
+`GET /api/v1/mobile/bootstrap` share the identity fields below; login adds the
+top-level `token`. Login and bootstrap both return the user's current
+`stores` array (`store_uuid`, `name`).
+
+- `entitlements.plan`: `id`, `name`, `slug`, and SaaS `code` (`starter_free`,
+  `cloud_standard`, or `cloud_premium`).
+- `entitlements.features` and `entitlements.limits`: the feature flags and
+  limits for that SaaS plan. `available_modules`, `enabled_modules`, and
+  `archetype_modules` remain separate lists.
+- `subscription`: `status`, `cancel_at_period_end`, `trial_ends_at`,
+  `current_period_end`, and `grace_period_ends_at`. Dates are ISO-8601 strings
+  or `null`; `status` is a string or `null`.
+- Identity `store_settings`: `allow_negative_stock`,
+  `require_pin_for_line_void`, `vat_registered`, `vat_rate`, `payment_config`,
+  and `updated_at`. Bootstrap additionally returns the selected
+  `store_uuid` and `tax_regime`. `StoreSetting.vat_registered` and `vat_rate`
+  are authoritative for mobile bootstrap; `tax_regime` is `VAT_REGISTERED`
+  when registered and `NON_VAT` otherwise.
+- `receipt_settings.receipt_tin` and
+  `receipt_settings.receipt_header_note` are the canonical receipt keys.
+
+The Cloud client uses this persisted SaaS entitlement payload in Cloud mode.
+`CAPOS1` signature verification is for Standalone mode only and must not write
+to or override Cloud entitlements.
+
+`PATCH /api/v1/mobile/store-settings` requires the selected authorized
+`store_uuid` and the current `store_settings.updated_at`. It accepts partial
+updates: owners (`tenant_admin`) may update store identity, receipt settings,
+payment flags, store mode, VAT settings, and shared POS controls; managers may
+update only `allow_negative_stock` and `require_pin_for_line_void`; staff are
+forbidden. The settings are workspace-wide. A successful response contains
+canonical `store_settings`; stale updates return `409` and must be refreshed
+from bootstrap. Cloud receipt saves must retain the current `receipt_tin` and
+`receipt_header_note` values when editing other fields.
+
+Authenticated POS/workspace mutation and settings routes enforce subscription
+usability. Login/logout remain available; `POST /api/v1/mobile/sales/sync` is
+also exempt so queued offline sales can replay. Sales sync remains subject to
+its API quota. Each Cloud-queued sale must carry its originating `store_uuid`;
+a per-sale UUID takes precedence over the optional top-level default UUID.
+Store UUIDs are server branch IDs, not the local Standalone license ID.
+
+The current mobile route set is: `POST /auth/login`, `POST /auth/logout`,
+`GET /auth/me`, `GET /bootstrap`, `PATCH /store-settings`,
+`POST /admin-bridge-token`, `POST /pin/verify`,
+`GET /business-day/current`, `POST /business-day/start`,
+`POST /business-day/reopen`, `GET /business-day/z-reading-preview`,
+`POST /business-day/end`, `POST /shifts/start`,
+`GET /shifts/current/x-reading`, `POST /shifts/end`,
+`GET|POST /loyalty/customers`, `POST /sales/sync`,
+`GET /sales/{sale}/receipt`, `POST /refunds/sync`,
+`POST /drawer/petty-cash/sync`, and `POST /loyalty/points/sync`.
+
 ## 1. Base URL, headers, and authentication
 
 ### Base URL
@@ -70,6 +127,9 @@ Successful response: `200 OK`
     "email": "cashier@example.test",
     "role": "tenant_user"
   },
+  "stores": [
+    {"store_uuid": "8c60b561-c6a1-4fdb-b7bc-37fe25133fe9", "name": "Demo Store"}
+  ],
   "tenant": {
     "id": 7,
     "uuid": "8c60b561-c6a1-4fdb-b7bc-37fe25133fe9",
@@ -81,12 +141,30 @@ Successful response: `200 OK`
   "entitlements": {
     "plan": {
       "id": 2,
-      "name": "Standard",
-      "slug": "standard"
+      "name": "Premium",
+      "slug": "premium",
+      "code": "cloud_premium"
     },
+    "features": {"multi_branch": true, "premium_themes": true},
+    "limits": {"max_stores": 3},
     "available_modules": ["retail", "cafe", "restaurant", "weight_bulk", "loyalty"],
     "enabled_modules": ["retail"],
     "archetype_modules": ["retail"]
+  },
+  "subscription": {
+    "status": "active",
+    "cancel_at_period_end": false,
+    "trial_ends_at": null,
+    "current_period_end": "2027-01-13T00:00:00+00:00",
+    "grace_period_ends_at": null
+  },
+  "store_settings": {
+    "allow_negative_stock": true,
+    "require_pin_for_line_void": false,
+    "vat_registered": false,
+    "vat_rate": "12.00",
+    "payment_config": {"cash": {"enabled": true}},
+    "updated_at": "2026-12-13T00:00:00+00:00"
   },
   "receipt_settings": {
     "store_name": "Demo Store",
@@ -148,6 +226,9 @@ response, without the top-level `token`:
     "email": "cashier@example.test",
     "role": "tenant_user"
   },
+  "stores": [
+    {"store_uuid": "8c60b561-c6a1-4fdb-b7bc-37fe25133fe9", "name": "Demo Store"}
+  ],
   "tenant": {
     "id": 7,
     "uuid": "8c60b561-c6a1-4fdb-b7bc-37fe25133fe9",
@@ -159,12 +240,30 @@ response, without the top-level `token`:
   "entitlements": {
     "plan": {
       "id": 2,
-      "name": "Standard",
-      "slug": "standard"
+      "name": "Premium",
+      "slug": "premium",
+      "code": "cloud_premium"
     },
+    "features": {"multi_branch": true, "premium_themes": true},
+    "limits": {"max_stores": 3},
     "available_modules": ["retail", "cafe", "restaurant", "weight_bulk", "loyalty"],
     "enabled_modules": ["retail"],
     "archetype_modules": ["retail"]
+  },
+  "subscription": {
+    "status": "active",
+    "cancel_at_period_end": false,
+    "trial_ends_at": null,
+    "current_period_end": "2027-01-13T00:00:00+00:00",
+    "grace_period_ends_at": null
+  },
+  "store_settings": {
+    "allow_negative_stock": true,
+    "require_pin_for_line_void": false,
+    "vat_registered": false,
+    "vat_rate": "12.00",
+    "payment_config": {"cash": {"enabled": true}},
+    "updated_at": "2026-12-13T00:00:00+00:00"
   },
   "receipt_settings": {
     "store_name": "Demo Store",
@@ -268,7 +367,32 @@ Top-level schema:
 ```json
 {
   "tenant": {},
-  "entitlements": {},
+  "stores": [],
+  "entitlements": {
+    "plan": {"id": 2, "name": "Premium", "slug": "premium", "code": "cloud_premium"},
+    "features": {},
+    "limits": {},
+    "available_modules": [],
+    "enabled_modules": [],
+    "archetype_modules": []
+  },
+  "subscription": {
+    "status": "active",
+    "cancel_at_period_end": false,
+    "trial_ends_at": null,
+    "current_period_end": null,
+    "grace_period_ends_at": null
+  },
+  "store_settings": {
+    "allow_negative_stock": true,
+    "require_pin_for_line_void": false,
+    "vat_registered": false,
+    "vat_rate": "12.00",
+    "tax_regime": "NON_VAT",
+    "payment_config": {},
+    "updated_at": null,
+    "store_uuid": "550e8400-e29b-41d4-a716-446655440000"
+  },
   "receipt_settings": {},
   "categories": [],
   "products": [],
@@ -287,20 +411,46 @@ Top-level schema:
 These are the identity payload fields described under login:
 
 - `tenant`: `id`, `uuid`, `name`, `slug`, `status`, `store_archetype`.
-- `entitlements.plan`: `id`, `name`, `slug`.
+- `stores`: authorized branches with `store_uuid` and `name`.
+- `entitlements.plan`: `id`, `name`, `slug`, and SaaS `code`.
+- `entitlements.features` and `entitlements.limits`: plan feature flags and
+  limits; available, enabled, and archetype module lists are separate.
+- `subscription`: billing `status`, cancellation flag, and trial, period, and
+  grace-period dates.
 - `entitlements.available_modules`: modules permitted by the active plan.
 - `entitlements.enabled_modules`: configured modules intersected with the
   modules available on the plan.
 - `entitlements.archetype_modules`: module key(s) belonging to the selected
   store archetype.
+- `store_settings`: `allow_negative_stock`, `require_pin_for_line_void`,
+  VAT registration/rate, `payment_config`, and `updated_at`; bootstrap adds
+  the selected `store_uuid` and derived `tax_regime`.
 - `receipt_settings`: `store_name`, `store_mode`, `store_address`,
   `contact_number`, `receipt_header_note`, `receipt_address`,
   `receipt_contact`, `receipt_tin`, `receipt_footer`,
   `receipt_footer_note`, and `receipt_paper_width`.
+  `store_settings` also includes the workspace settings `updated_at` precondition
+  and safe payment-method enabled flags (`payment_config`); PIN hashes and payment
+  QR storage paths are not returned.
 
 `receipt_paper_width` is `58mm` or `80mm`; if no setting is present, the API
 defaults to `58mm`. The fallback `receipt_footer_note` is
 `"Thank you for supporting local!"`.
+
+### `PATCH /api/v1/mobile/store-settings`
+
+The request includes the selected authorized `store_uuid` and the current
+`store_settings.updated_at` value. Settings are workspace-wide, even when a
+specific branch is selected. Owners (`tenant_admin`) can update store identity,
+receipt rules, payment methods, business store mode, VAT settings, and the
+shared POS controls. Managers can update only `allow_negative_stock` and
+`require_pin_for_line_void`; staff receive `403`.
+
+A stale `updated_at` returns `409 Conflict`. Refresh bootstrap and review the
+canonical settings before retrying. Cloud workspace changes are online-only and
+are never queued or saved as local overrides. Device preferences such as POS
+view, theme, printer, and cash-drawer configuration remain local and survive
+bootstrap hydration. Standalone mode continues to save settings locally.
 
 #### Archetypes and module keys
 

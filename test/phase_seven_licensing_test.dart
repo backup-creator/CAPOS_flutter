@@ -154,6 +154,10 @@ void main() {
       licensePublicKeyBytes: publicKey.bytes,
     );
     addTearDown(database.close);
+    await database.saveLocalStoreProfile({
+      'store_uuid': await database.storeUuid(),
+      'store_name': 'Standalone License Test',
+    });
 
     for (var index = 1; index <= 15; index++) {
       await database.saveProduct({
