@@ -70,7 +70,7 @@ void main() {
 
       final database = await PosDatabase.open(databasePath: filePath);
       addTearDown(database.close);
-      expect(await database.db.getVersion(), 16);
+      expect(await database.db.getVersion(), 17);
       final productColumns = await database.db.rawQuery(
         'PRAGMA table_info(products)',
       );

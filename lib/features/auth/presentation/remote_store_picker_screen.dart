@@ -103,9 +103,16 @@ class RemoteStorePickerScreen extends StatelessWidget {
                                         ),
                                         const SizedBox(height: 4),
                                         Text(
-                                          store.uuid,
+                                          store.isChildWorkspace
+                                              ? 'Workspace · ${store.tenantName ?? 'Business'}'
+                                              : store.uuid,
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
+                                          style: store.isChildWorkspace
+                                              ? Theme.of(context)
+                                                    .textTheme
+                                                    .labelMedium
+                                              : null,
                                         ),
                                       ],
                                     ),

@@ -139,7 +139,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   bool get _canSystemPop =>
       !_locked && (_drawerOpen || (_tab == 0 && _cart.isEmpty));
 
-  bool get _hasCafe => _moduleEnabled('cafe') || _archetype == 'cafe';
   bool get _hasLoyalty =>
       _moduleEnabled('loyalty') && _loyaltyProgram?['is_enabled'] == true;
   bool get _pointsLoyaltyEnabled => _storeSettings['loyalty_enabled'] == true;
@@ -158,6 +157,20 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     if (value is num) return value != 0;
     if (value is String) return value.toLowerCase() == 'true' || value == '1';
     return fallback;
+  }
+
+  bool _paymentMethodEnabled(String method) {
+    final config = _storeSettings['payment_config'];
+    if (config is! Map) return false;
+    final value = config[method];
+    if (value is bool) return value;
+    if (value is Map) {
+      final enabled = value['enabled'];
+      if (enabled is bool) return enabled;
+      if (enabled is num) return enabled != 0;
+      if (enabled is String) return enabled.toLowerCase() == 'true';
+    }
+    return false;
   }
 
   bool get _allowNegativeStock => _settingBool('allow_negative_stock', true);
@@ -2559,6 +2572,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             'assigned_staff_id': line.assignedStaffId,
             'batch_number': line.batchNumber,
             'expiry_date': line.expiryDate,
+            'item_note': line.itemNote,
           },
       ],
       'cart_state': {
@@ -2892,7 +2906,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             ..discount = _discountFromParkedPayload(saved['line_discount'])
             ..assignedStaffId = saved['assigned_staff_id'] as int?
             ..batchNumber = saved['batch_number'] as String?
-            ..expiryDate = saved['expiry_date'] as String?;
+            ..expiryDate = saved['expiry_date'] as String?
+            ..itemNote = saved['item_note'] as String?;
       final modifiers = saved['modifiers'];
       if (modifiers is List) {
         line.modifiers.addAll(
@@ -3681,6 +3696,108 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     onChanged?.call();
   }
 
+  Future<void> _editCartLineNote(
+    _CartLine line, {
+    VoidCallback? onChanged,
+  }) async {
+    final note = await showDialog<String>(
+      context: context,
+      builder: (_) => _CartLineNoteDialog(initialValue: line.itemNote ?? ''),
+    );
+    if (!mounted || note == null) return;
+    setState(() => line.itemNote = note.isEmpty ? null : note);
+    onChanged?.call();
+  }
+
+  Future<void> _editCartLineModifiers(
+    _CartLine line, {
+    VoidCallback? onChanged,
+  }) async {
+    final rawModifiers = line.product['modifiers'];
+    final options = rawModifiers is List
+        ? rawModifiers.whereType<Map>().map(Map<String, dynamic>.from).toList()
+        : <Map<String, dynamic>>[];
+    if (options.isEmpty) return;
+    String keyFor(Map<String, dynamic> value) =>
+        '${value['id'] ?? value['name'] ?? ''}';
+    final selected = <String>{
+      for (final modifier in line.modifiers) keyFor(modifier),
+    };
+    final modifiers = await showModalBottomSheet<List<Map<String, dynamic>>>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (sheetContext, setSheetState) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'Customize modifiers',
+                  style: Theme.of(sheetContext).textTheme.titleLarge,
+                ),
+                const SizedBox(height: 8),
+                ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: MediaQuery.sizeOf(sheetContext).height * .55,
+                  ),
+                  child: ListView(
+                    shrinkWrap: true,
+                    children: [
+                      for (final modifier in options)
+                        CheckboxListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text('${modifier['name'] ?? 'Modifier'}'),
+                          subtitle: _number(modifier['additional_price']) > 0
+                              ? Text(
+                                  '+${_money(_number(modifier['additional_price']))}',
+                                )
+                              : null,
+                          value: selected.contains(keyFor(modifier)),
+                          onChanged: (enabled) => setSheetState(() {
+                            final key = keyFor(modifier);
+                            if (enabled == true) {
+                              selected.add(key);
+                            } else {
+                              selected.remove(key);
+                            }
+                          }),
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 8),
+                FilledButton(
+                  onPressed: () => Navigator.pop(sheetContext, [
+                    for (final modifier in options)
+                      if (selected.contains(keyFor(modifier)))
+                        {
+                          'id': modifier['id'],
+                          'name': modifier['name'],
+                          'additional_price': modifier['additional_price'],
+                        },
+                  ]),
+                  child: const Text('Save modifiers'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    if (!mounted || modifiers == null) return;
+    setState(() {
+      line.modifiers
+        ..clear()
+        ..addAll(modifiers);
+    });
+    onChanged?.call();
+  }
+
   void _removeLineDiscount(_CartLine line, {VoidCallback? onChanged}) {
     setState(() => line.discount = null);
     onChanged?.call();
@@ -3822,6 +3939,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         total: total,
         tax: amounts.tax,
         loyaltyCreditCentavos: loyaltyCreditCentavos,
+        bankTransferEnabled: _paymentMethodEnabled('bank_transfer'),
         gcashQr: _storeSettings['gcash_qr_blob'] is Uint8List
             ? _storeSettings['gcash_qr_blob'] as Uint8List
             : null,
@@ -3885,7 +4003,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         'line_total': lineTotal,
         'assigned_staff_id': line.assignedStaffId,
         'service_status': _isService ? 'pending' : null,
-        'item_note': null,
+        'item_note': line.itemNote,
         'unit_name': product['unit_name'],
         'batch_number': line.batchNumber ?? product['batch_number'],
         'expiry_date': line.expiryDate ?? product['expiry_date'],
@@ -3909,11 +4027,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         {
           'payment_id': paymentAllocations[index].paymentId,
           'uuid': paymentAllocations[index].paymentId,
-          'method':
-              paymentAllocations[index].method ==
-                  accounting.TenderMethod.loyaltyPoints
-              ? 'loyalty_points'
-              : paymentAllocations[index].method.name,
+          'method': accounting.paymentMethodApiCode(
+            paymentAllocations[index].method,
+          ),
           'amount': accounting.pesosFromCents(
             paymentAllocations[index].appliedCents,
           ),
@@ -4105,6 +4221,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             storeSettings: _storeSettings,
             printerSettings: _storeSettings,
             printController: ref.read(posPrintControllerProvider),
+            cloudMode: !_localMode,
             onlineActionsAvailable: () =>
                 canRunOnlineAction(online: _online, localMode: _localMode),
             onVoidSale: _voidSale,
@@ -4234,6 +4351,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       _message('Owner / Manager PIN not recognized.');
       return null;
     }
+    final managerId = manager['id'];
+    final reason = '${request['reason'] ?? ''}'.trim();
+    if (managerId is! int || reason.isEmpty) {
+      _message('This refund request is incomplete.');
+      return null;
+    }
     final shiftId = _shift?['uuid']?.toString();
     if (shiftId == null || shiftId.isEmpty) {
       _message('An open shift is required to record a refund.');
@@ -4263,7 +4386,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           'sale_item_id': saleItemId,
           'quantity': line['quantity'],
           'refund_amount_centavos': line['refundAmountCentavos'],
-          'disposition': line['stockDisposition'],
+          'stock_disposition': line['stockDisposition'],
         };
         if (productId != null) wireItem['product_id'] = productId;
         final variantId = original?['product_variant_id'];
@@ -4288,23 +4411,22 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         (sum, line) =>
             sum + ((line['refundAmountCentavos'] as num?)?.toInt() ?? 0),
       );
+      final refundPayload = serializeMobileRefundPayload(
+        id: refundId,
+        originalSaleId: saleId,
+        refundShiftId: shiftId,
+        totalRefundCentavos: totalRefundCentavos,
+        reason: reason,
+        authorizedByUserId: managerId,
+        authorizedByRole: '${manager['role'] ?? ''}',
+        items: wireItems,
+        settlements: wireSettlements,
+      );
       final result = await runOnlineOnlyAction<Map<String, dynamic>>(
         available: canRunOnlineAction(online: _online, localMode: _localMode),
         onMessage: _message,
         action: () async {
-          final response = await _api.syncRefunds([
-            {
-              'id': refundId,
-              'original_sale_id': saleId,
-              'refund_shift_id': shiftId,
-              'total_refund_centavos': totalRefundCentavos,
-              'reason': request['reason'],
-              'authorized_by_user_id': manager['id'],
-              'authorized_by_role': manager['role'],
-              'items': wireItems,
-              'settlements': wireSettlements,
-            },
-          ]);
+          final response = await _api.syncRefunds([refundPayload]);
           final failure = _batchSyncFailure(
             response,
             requested: 1,
@@ -4315,7 +4437,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             refundId: refundId,
             originalSaleId: saleId,
             refundShiftId: shiftId,
-            reason: '${request['reason'] ?? ''}',
+            reason: reason,
             authorizedBy: manager,
             items: localItems,
             settlements: localSettlements,
@@ -5242,16 +5364,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   onSelected: (_) => setState(() => _selectedCategory = null),
                 ),
               ),
-              for (final category in _categories)
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 3),
-                  child: ChoiceChip(
-                    label: Text('${category['name']}'),
-                    selected: _selectedCategory == '${category['id']}',
-                    onSelected: (_) =>
-                        setState(() => _selectedCategory = '${category['id']}'),
-                  ),
-                ),
+              for (final category in _categories) _categoryFilterChip(category),
             ],
           ),
         ),
@@ -5524,6 +5637,52 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     ),
   );
 
+  Color? _categoryColor(Map<String, dynamic>? category) {
+    final value = category?['color'];
+    if (value is! String) return null;
+    final hex = value.trim().replaceFirst('#', '');
+    if (!RegExp(r'^[0-9a-fA-F]{6}$').hasMatch(hex)) return null;
+    return Color(0xFF000000 | int.parse(hex, radix: 16));
+  }
+
+  Color _categoryForeground(Color background) =>
+      background.computeLuminance() > 0.179 ? Colors.black : Colors.white;
+
+  Widget _categoryFilterChip(Map<String, dynamic> category) {
+    final selected = _selectedCategory == '${category['id']}';
+    final color = _categoryColor(category);
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 3),
+      child: ChoiceChip(
+        label: Text('${category['name']}'),
+        selected: selected,
+        selectedColor: color,
+        backgroundColor: color?.withValues(alpha: .14),
+        labelStyle: TextStyle(
+          color: selected && color != null
+              ? _categoryForeground(color)
+              : AppColors.inkPrimary,
+        ),
+        onSelected: (_) =>
+            setState(() => _selectedCategory = '${category['id']}'),
+      ),
+    );
+  }
+
+  bool _hasExpiringBatchSoon(List batches) {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    return batches.whereType<Map>().any((batch) {
+      final quantity = batch['qty_after'];
+      if (quantity is num && quantity <= 0) return false;
+      final expiry = DateTime.tryParse('${batch['expiry_date'] ?? ''}');
+      if (expiry == null) return false;
+      final expiryDay = DateTime(expiry.year, expiry.month, expiry.day);
+      final daysUntilExpiry = expiryDay.difference(today).inDays;
+      return daysUntilExpiry >= 0 && daysUntilExpiry <= 30;
+    });
+  }
+
   Widget _productCard(Map<String, dynamic> product) {
     final semantic =
         Theme.of(context).extension<PosSemanticColors>() ??
@@ -5532,10 +5691,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final category = _categories.where(
       (item) => item['id'] == product['category_id'],
     );
-    final productMeta = [
-      if ('${product['sku'] ?? ''}'.trim().isNotEmpty) '${product['sku']}',
-      if (category.isNotEmpty) '${category.first['name']}',
-    ].join(' · ');
     final outOfStock = product['track_inventory'] == true && stock <= 0;
     final lowStock =
         product['track_inventory'] == true &&
@@ -5549,7 +5704,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final batchList = product['active_batches'] is List
         ? product['active_batches'] as List
         : const [];
+    final expiringSoon = _hasExpiringBatchSoon(batchList);
     final imageBlob = product['image_blob'];
+    final categoryColor = _categoryColor(
+      category.isEmpty ? null : category.first,
+    );
+    final sku = '${product['sku'] ?? ''}'.trim();
     final productName = '${product['name'] ?? ''}'.trim();
     final categoryName = category.isNotEmpty
         ? '${category.first['name']}'.trim()
@@ -5561,6 +5721,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         : '•';
     return Card(
       clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: categoryColor == null
+            ? BorderSide.none
+            : BorderSide(color: categoryColor, width: 1.5),
+      ),
       child: InkWell(
         onTap: () => _addProduct(product),
         child: Padding(
@@ -5570,38 +5736,66 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             children: [
               ClipRRect(
                 borderRadius: BorderRadius.circular(10),
-                child: _showProductImages && imageBlob is Uint8List
-                    ? Container(
-                        height: 78,
-                        width: double.infinity,
-                        color: AppColors.surfaceSubtle,
-                        alignment: Alignment.center,
-                        child: Image.memory(
-                          imageBlob,
-                          width: double.infinity,
-                          height: 78,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, _, _) => const Icon(
-                            Icons.inventory_2_outlined,
-                            size: 34,
-                            color: AppColors.inkMuted,
+                child: Stack(
+                  children: [
+                    _showProductImages && imageBlob is Uint8List
+                        ? Container(
+                            height: 78,
+                            width: double.infinity,
+                            color: AppColors.surfaceSubtle,
+                            alignment: Alignment.center,
+                            child: Image.memory(
+                              imageBlob,
+                              width: double.infinity,
+                              height: 78,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, _, _) => const Icon(
+                                Icons.inventory_2_outlined,
+                                size: 34,
+                                color: AppColors.inkMuted,
+                              ),
+                            ),
+                          )
+                        : Container(
+                            height: 78,
+                            width: double.infinity,
+                            color: AppColors.surfaceSubtle,
+                            alignment: Alignment.center,
+                            child: Text(
+                              fallbackLabel,
+                              style: const TextStyle(
+                                color: AppColors.inkMuted,
+                                fontSize: 36,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
                           ),
-                        ),
-                      )
-                    : Container(
-                        height: 78,
-                        width: double.infinity,
-                        color: AppColors.surfaceSubtle,
-                        alignment: Alignment.center,
-                        child: Text(
-                          fallbackLabel,
-                          style: const TextStyle(
-                            color: AppColors.inkMuted,
-                            fontSize: 36,
-                            fontWeight: FontWeight.w700,
+                    if (expiringSoon)
+                      Positioned(
+                        top: 4,
+                        right: 4,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: AppColors.warningSoft,
+                            border: Border.all(color: AppColors.warning),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: const Text(
+                            'Expiring soon',
+                            style: TextStyle(
+                              color: AppColors.warning,
+                              fontSize: 9,
+                              fontWeight: FontWeight.w700,
+                            ),
                           ),
                         ),
                       ),
+                  ],
+                ),
               ),
               const SizedBox(height: 4),
               Text(
@@ -5614,17 +5808,51 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   fontWeight: FontWeight.w700,
                 ),
               ),
-              if (productMeta.isNotEmpty) ...[
+              if (sku.isNotEmpty || categoryName.isNotEmpty) ...[
                 const SizedBox(height: 2),
-                Text(
-                  productMeta,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: AppColors.inkSecondary,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w500,
-                  ),
+                Row(
+                  children: [
+                    if (sku.isNotEmpty)
+                      Expanded(
+                        child: Text(
+                          sku,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: AppColors.inkSecondary,
+                            fontSize: 10,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    if (sku.isNotEmpty && categoryName.isNotEmpty)
+                      const SizedBox(width: 4),
+                    if (categoryName.isNotEmpty)
+                      Flexible(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 5,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: categoryColor ?? AppColors.surfaceSubtle,
+                            borderRadius: BorderRadius.circular(5),
+                          ),
+                          child: Text(
+                            categoryName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: categoryColor == null
+                                  ? AppColors.inkSecondary
+                                  : _categoryForeground(categoryColor),
+                              fontSize: 10,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
               ],
               const SizedBox(height: 3),
@@ -6203,12 +6431,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   children: [
                     Row(
                       children: [
-                        Text(
-                          'Current sale',
-                          style: Theme.of(sheetContext).textTheme.titleLarge
-                              ?.copyWith(fontWeight: FontWeight.w700),
+                        Expanded(
+                          child: Text(
+                            'Current sale',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(sheetContext).textTheme.titleLarge
+                                ?.copyWith(fontWeight: FontWeight.w700),
+                          ),
                         ),
-                        const Spacer(),
                         if (_cart.isNotEmpty)
                           IconButton(
                             tooltip: 'Clear cart',
@@ -6395,6 +6626,22 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               ),
             ],
           ),
+          if (line.itemNote != null)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Padding(
+                padding: const EdgeInsets.only(top: 3),
+                child: Text(
+                  'Note: ${line.itemNote}',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: AppColors.inkSecondary,
+                    fontSize: 11,
+                  ),
+                ),
+              ),
+            ),
           if (line.discount != null)
             Row(
               children: [
@@ -6443,32 +6690,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 icon: const Icon(Icons.add_circle_outline),
               ),
               const Spacer(),
-              if (_hasCafe && modifiers.isNotEmpty)
-                PopupMenuButton<Map<String, dynamic>>(
-                  tooltip: 'Drink modifiers',
+              if (modifiers.isNotEmpty)
+                IconButton(
+                  tooltip: 'Edit modifiers',
                   icon: const Icon(Icons.tune),
-                  onSelected: (modifier) {
-                    setState(() {
-                      line.modifiers.add({
-                        'id': modifier['id'],
-                        'name': modifier['name'],
-                        'additional_price': modifier['additional_price'],
-                      });
-                    });
-                    onChanged?.call();
-                  },
-                  itemBuilder: (_) => modifiers.whereType<Map>().map((
-                    modifier,
-                  ) {
-                    final value = Map<String, dynamic>.from(modifier);
-                    return PopupMenuItem(
-                      value: value,
-                      child: Text(
-                        '${value['name']} +₱${value['additional_price'] ?? '0.00'}',
-                        style: AppTextStyles.price,
-                      ),
-                    );
-                  }).toList(),
+                  onPressed: () =>
+                      _editCartLineModifiers(line, onChanged: onChanged),
                 ),
               if (_isService && _staff.isNotEmpty)
                 Flexible(
@@ -6497,14 +6724,33 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           ),
           Align(
             alignment: Alignment.centerRight,
-            child: TextButton.icon(
-              onPressed: () => _editLineDiscount(line, onChanged: onChanged),
-              icon: const Icon(Icons.percent, size: 16),
-              label: Text(line.discount == null ? 'Line discount' : 'Edit'),
-              style: TextButton.styleFrom(
-                minimumSize: const Size(48, 34),
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-              ),
+            child: Wrap(
+              alignment: WrapAlignment.end,
+              spacing: 4,
+              children: [
+                TextButton.icon(
+                  onPressed: () =>
+                      _editCartLineNote(line, onChanged: onChanged),
+                  icon: const Icon(Icons.sticky_note_2_outlined, size: 16),
+                  label: Text(
+                    line.itemNote == null ? 'Item note' : 'Edit note',
+                  ),
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(48, 34),
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: () =>
+                      _editLineDiscount(line, onChanged: onChanged),
+                  icon: const Icon(Icons.percent, size: 16),
+                  label: Text(line.discount == null ? 'Line discount' : 'Edit'),
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(48, 34),
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                ),
+              ],
             ),
           ),
         ],
@@ -6555,6 +6801,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   storeSettings: _storeSettings,
                   printerSettings: _storeSettings,
                   printController: ref.read(posPrintControllerProvider),
+                  cloudMode: !_localMode,
                   onlineActionsAvailable: () => canRunOnlineAction(
                     online: _online,
                     localMode: _localMode,
@@ -6689,6 +6936,7 @@ class _CartLine {
   int? assignedStaffId;
   String? batchNumber;
   String? expiryDate;
+  String? itemNote;
 
   static Map<String, dynamic>? _firstBatch(Map<String, dynamic> product) {
     final batches = product['active_batches'];
@@ -6755,6 +7003,7 @@ class _CheckoutSheet extends StatefulWidget {
     required this.total,
     required this.tax,
     this.loyaltyCreditCentavos = 0,
+    this.bankTransferEnabled = false,
     this.gcashQr,
     this.mayaQr,
   });
@@ -6762,6 +7011,7 @@ class _CheckoutSheet extends StatefulWidget {
   final double total;
   final SaleTaxBreakdown tax;
   final int loyaltyCreditCentavos;
+  final bool bankTransferEnabled;
   final Uint8List? gcashQr;
   final Uint8List? mayaQr;
 
@@ -6933,6 +7183,13 @@ class _CheckoutSheetState extends State<_CheckoutSheet> {
   Widget build(BuildContext context) {
     final remaining = _remainingCentavos;
     final tendered = _currentTenderCentavos;
+    final paymentOptions = <(accounting.TenderMethod, String)>[
+      (accounting.TenderMethod.cash, 'Cash'),
+      (accounting.TenderMethod.gcash, 'GCash'),
+      (accounting.TenderMethod.maya, 'Maya'),
+      if (widget.bankTransferEnabled)
+        (accounting.TenderMethod.bank, 'Bank Transfer'),
+    ];
     final completesWithCurrent = remaining == 0 || tendered >= remaining;
     final overpaidNonCash =
         _method != accounting.TenderMethod.cash && tendered > remaining;
@@ -6953,229 +7210,245 @@ class _CheckoutSheetState extends State<_CheckoutSheet> {
         child: Center(
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 560),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  'Checkout · ${_money(widget.total)}',
-                  style: AppTextStyles.total.copyWith(fontSize: 20),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  'Remaining due  ${_money(accounting.pesosFromCents(remaining))}',
-                  style: AppTextStyles.price,
-                ),
-                if (widget.tax.taxRegime == accounting.TaxRegime.percentageTax)
-                  const Padding(
-                    padding: EdgeInsets.only(top: 6),
-                    child: Text(
-                      'Percentage Tax is a business filing regime; no line tax is added to this receipt.',
-                      style: TextStyle(color: AppColors.inkSecondary),
-                    ),
+            child: SingleChildScrollView(
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    'Checkout · ${_money(widget.total)}',
+                    style: AppTextStyles.total.copyWith(fontSize: 20),
                   ),
-                if (!widget.tax.isVatRegistered)
-                  const Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text(
-                      'No VAT charged on receipt',
-                      style: TextStyle(
-                        color: AppColors.inkSecondary,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  )
-                else
-                  for (final entry in {
-                    'VATable Sales': widget.tax.taxableSalesTotal,
-                    'VAT Amount': widget.tax.vatAmount,
-                    'VAT-Exempt Sales': widget.tax.vatExemptSalesTotal,
-                    'Zero-Rated Sales': widget.tax.zeroRatedSalesTotal,
-                    'Senior/PWD Discount': -widget.tax.seniorPwdDiscountAmount,
-                  }.entries)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 2),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              entry.key,
-                              style: const TextStyle(
-                                color: AppColors.inkSecondary,
-                              ),
-                            ),
-                          ),
-                          Text(
-                            '₱${entry.value.toStringAsFixed(2)}',
-                            style: AppTextStyles.quantity,
-                          ),
-                        ],
-                      ),
-                    ),
-                const SizedBox(height: 14),
-                SegmentedButton<String>(
-                  segments: const [
-                    ButtonSegment(value: 'cash', label: Text('Cash')),
-                    ButtonSegment(value: 'gcash', label: Text('GCash')),
-                    ButtonSegment(value: 'maya', label: Text('Maya')),
-                  ],
-                  selected: {_method.name},
-                  onSelectionChanged: (value) => setState(() {
-                    _method = accounting.TenderMethod.values.firstWhere(
-                      (method) => method.name == value.first,
-                    );
-                    _verifiedCurrentEwallet = false;
-                  }),
-                ),
-                if (_isEwallet) ...[
-                  const SizedBox(height: 10),
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: AppColors.warningSoft,
-                      border: Border.all(color: AppColors.warning),
-                      borderRadius: BorderRadius.circular(AppRadius.control),
-                    ),
-                    child: const Text(
-                      'DISPLAY ONLY — Verify payment received in your GCash/Maya app before confirming.',
-                      style: TextStyle(
-                        color: AppColors.inkPrimary,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'Remaining due  ${_money(accounting.pesosFromCents(remaining))}',
+                    style: AppTextStyles.price,
                   ),
-                  if (_currentQr != null)
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: TextButton.icon(
-                        onPressed: _showStoreQr,
-                        icon: const Icon(Icons.qr_code_2),
-                        label: const Text('Show Store QR'),
+                  if (widget.tax.taxRegime ==
+                      accounting.TaxRegime.percentageTax)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 6),
+                      child: Text(
+                        'Percentage Tax is a business filing regime; no line tax is added to this receipt.',
+                        style: TextStyle(color: AppColors.inkSecondary),
                       ),
                     ),
-                  CheckboxListTile(
-                    contentPadding: EdgeInsets.zero,
-                    value: _verifiedCurrentEwallet,
-                    title: const Text('I verified payment was received'),
-                    onChanged: (value) => setState(
-                      () => _verifiedCurrentEwallet = value ?? false,
-                    ),
-                  ),
-                ],
-                if (_legs.isNotEmpty) ...[
-                  const SizedBox(height: 8),
-                  for (final leg in _legs)
-                    Align(
+                  if (!widget.tax.isVatRegistered)
+                    const Align(
                       alignment: Alignment.centerLeft,
                       child: Text(
-                        '${leg.method == accounting.TenderMethod.loyaltyPoints ? 'LOYALTY POINTS' : leg.method.name.toUpperCase()} · ${_money(accounting.pesosFromCents(leg.tenderedCentavos))}',
+                        'No VAT charged on receipt',
+                        style: TextStyle(
+                          color: AppColors.inkSecondary,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
-                    ),
-                ],
-                if (remaining > 0) ...[
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: _tender,
-                    style: AppTextStyles.price,
-                    keyboardType: const TextInputType.numberWithOptions(
-                      decimal: true,
-                    ),
-                    onChanged: (_) => setState(() {}),
-                    decoration: const InputDecoration(
-                      prefixText: '₱ ',
-                      labelText: 'Tender amount',
-                    ),
-                  ),
-                  const SizedBox(height: 8),
+                    )
+                  else
+                    for (final entry in {
+                      'VATable Sales': widget.tax.taxableSalesTotal,
+                      'VAT Amount': widget.tax.vatAmount,
+                      'VAT-Exempt Sales': widget.tax.vatExemptSalesTotal,
+                      'Zero-Rated Sales': widget.tax.zeroRatedSalesTotal,
+                      'Senior/PWD Discount':
+                          -widget.tax.seniorPwdDiscountAmount,
+                    }.entries)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 2),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                entry.key,
+                                style: const TextStyle(
+                                  color: AppColors.inkSecondary,
+                                ),
+                              ),
+                            ),
+                            Text(
+                              '₱${entry.value.toStringAsFixed(2)}',
+                              style: AppTextStyles.quantity,
+                            ),
+                          ],
+                        ),
+                      ),
+                  const SizedBox(height: 14),
                   Wrap(
                     spacing: 8,
-                    runSpacing: 8,
+                    runSpacing: 4,
                     children: [
-                      ActionChip(
-                        avatar: const Icon(Icons.done, size: 16),
-                        label: Text(
-                          'Exact ${_money(accounting.pesosFromCents(remaining))}',
+                      for (final (method, label) in paymentOptions)
+                        ChoiceChip(
+                          label: Text(label),
+                          selected: _method == method,
+                          onSelected: (_) => setState(() {
+                            _method = method;
+                            _verifiedCurrentEwallet = false;
+                          }),
                         ),
-                        onPressed: _setExactAmount,
-                      ),
-                      if (_method == accounting.TenderMethod.cash)
-                        for (final bill in [20, 50, 100, 500, 1000])
-                          ActionChip(
-                            label: Text('₱$bill'),
-                            onPressed: () =>
-                                setState(() => _tender.text = '$bill'),
-                          ),
                     ],
                   ),
-                  if (_method == accounting.TenderMethod.cash) ...[
-                    Text(
-                      'Change  ${_money(accounting.pesosFromCents(changeCentavos))}',
-                      style: AppTextStyles.price,
-                    ),
-                  ] else
-                    Padding(
-                      padding: const EdgeInsets.only(top: 12),
-                      child: TextField(
-                        controller: _reference,
-                        decoration: const InputDecoration(
-                          labelText: 'Reference number (optional)',
+                  if (_isEwallet) ...[
+                    const SizedBox(height: 10),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: AppColors.warningSoft,
+                        border: Border.all(color: AppColors.warning),
+                        borderRadius: BorderRadius.circular(AppRadius.control),
+                      ),
+                      child: const Text(
+                        'DISPLAY ONLY — Verify payment received in your GCash/Maya app before confirming.',
+                        style: TextStyle(
+                          color: AppColors.inkPrimary,
+                          fontWeight: FontWeight.w700,
                         ),
                       ),
                     ),
-                ],
-                const SizedBox(height: 14),
-                Row(
-                  children: [
-                    if (remaining > 0 && tendered > 0 && !completesWithCurrent)
+                    if (_currentQr != null)
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: TextButton.icon(
+                          onPressed: _showStoreQr,
+                          icon: const Icon(Icons.qr_code_2),
+                          label: const Text('Show Store QR'),
+                        ),
+                      ),
+                    CheckboxListTile(
+                      contentPadding: EdgeInsets.zero,
+                      value: _verifiedCurrentEwallet,
+                      title: const Text('I verified payment was received'),
+                      onChanged: (value) => setState(
+                        () => _verifiedCurrentEwallet = value ?? false,
+                      ),
+                    ),
+                  ],
+                  if (_legs.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    for (final leg in _legs)
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          '${switch (leg.method) {
+                            accounting.TenderMethod.loyaltyPoints => 'LOYALTY POINTS',
+                            accounting.TenderMethod.bank => 'BANK TRANSFER',
+                            _ => leg.method.name.toUpperCase(),
+                          }} · ${_money(accounting.pesosFromCents(leg.tenderedCentavos))}',
+                        ),
+                      ),
+                  ],
+                  if (remaining > 0) ...[
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: _tender,
+                      style: AppTextStyles.price,
+                      keyboardType: const TextInputType.numberWithOptions(
+                        decimal: true,
+                      ),
+                      onChanged: (_) => setState(() {}),
+                      decoration: const InputDecoration(
+                        prefixText: '₱ ',
+                        labelText: 'Tender amount',
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        ActionChip(
+                          avatar: const Icon(Icons.done, size: 16),
+                          label: Text(
+                            'Exact ${_money(accounting.pesosFromCents(remaining))}',
+                          ),
+                          onPressed: _setExactAmount,
+                        ),
+                        if (_method == accounting.TenderMethod.cash)
+                          for (final bill in [20, 50, 100, 500, 1000])
+                            ActionChip(
+                              label: Text('₱$bill'),
+                              onPressed: () =>
+                                  setState(() => _tender.text = '$bill'),
+                            ),
+                      ],
+                    ),
+                    if (_method == accounting.TenderMethod.cash) ...[
+                      Text(
+                        'Change  ${_money(accounting.pesosFromCents(changeCentavos))}',
+                        style: AppTextStyles.price,
+                      ),
+                    ] else
+                      Padding(
+                        padding: const EdgeInsets.only(top: 12),
+                        child: TextField(
+                          controller: _reference,
+                          decoration: InputDecoration(
+                            labelText: _method == accounting.TenderMethod.bank
+                                ? 'Bank transfer reference number (optional)'
+                                : 'Reference number (optional)',
+                          ),
+                        ),
+                      ),
+                  ],
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
+                      if (remaining > 0 &&
+                          tendered > 0 &&
+                          !completesWithCurrent)
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed:
+                                overpaidNonCash ||
+                                    (_isEwallet && !_verifiedCurrentEwallet)
+                                ? null
+                                : _addCurrentPayment,
+                            child: const Text('Add tender'),
+                          ),
+                        ),
+                      if (remaining > 0 &&
+                          tendered > 0 &&
+                          !completesWithCurrent)
+                        const SizedBox(width: 8),
                       Expanded(
-                        child: OutlinedButton(
+                        child: FilledButton(
                           onPressed:
                               overpaidNonCash ||
                                   (_isEwallet && !_verifiedCurrentEwallet)
                               ? null
-                              : _addCurrentPayment,
-                          child: const Text('Add tender'),
+                              : completesWithCurrent && tendered > 0
+                              ? () {
+                                  final reference = _reference.text.trim();
+                                  _finish(
+                                    current: _PaymentLegDraft(
+                                      id: const Uuid().v4(),
+                                      method: _method,
+                                      tenderedCentavos: tendered,
+                                      reference: reference.isEmpty
+                                          ? null
+                                          : reference,
+                                    ),
+                                  );
+                                }
+                              : remaining == 0
+                              ? _finish
+                              : null,
+                          style: FilledButton.styleFrom(
+                            minimumSize: const Size(0, 52),
+                          ),
+                          child: Text(
+                            completesWithCurrent
+                                ? 'Complete sale'
+                                : 'Add payment',
+                          ),
                         ),
                       ),
-                    if (remaining > 0 && tendered > 0 && !completesWithCurrent)
-                      const SizedBox(width: 8),
-                    Expanded(
-                      child: FilledButton(
-                        onPressed:
-                            overpaidNonCash ||
-                                (_isEwallet && !_verifiedCurrentEwallet)
-                            ? null
-                            : completesWithCurrent && tendered > 0
-                            ? () {
-                                final reference = _reference.text.trim();
-                                _finish(
-                                  current: _PaymentLegDraft(
-                                    id: const Uuid().v4(),
-                                    method: _method,
-                                    tenderedCentavos: tendered,
-                                    reference: reference.isEmpty
-                                        ? null
-                                        : reference,
-                                  ),
-                                );
-                              }
-                            : remaining == 0
-                            ? _finish
-                            : null,
-                        style: FilledButton.styleFrom(
-                          minimumSize: const Size(0, 52),
-                        ),
-                        child: Text(
-                          completesWithCurrent
-                              ? 'Complete sale'
-                              : 'Add payment',
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
+                    ],
+                  ),
+                ],
+              ),
             ),
           ),
         ),
@@ -7385,6 +7658,60 @@ class _OpenPriceDialogState extends State<_OpenPriceDialog> {
           );
         },
         child: const Text('Add item'),
+      ),
+    ],
+  );
+}
+
+class _CartLineNoteDialog extends StatefulWidget {
+  const _CartLineNoteDialog({required this.initialValue});
+
+  final String initialValue;
+
+  @override
+  State<_CartLineNoteDialog> createState() => _CartLineNoteDialogState();
+}
+
+class _CartLineNoteDialogState extends State<_CartLineNoteDialog> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialValue);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('Item note'),
+    content: TextField(
+      controller: _controller,
+      autofocus: true,
+      maxLength: 1000,
+      maxLines: 3,
+      decoration: const InputDecoration(
+        labelText: 'Note for this item',
+        alignLabelWithHint: true,
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Cancel'),
+      ),
+      TextButton(
+        onPressed: () => Navigator.pop(context, ''),
+        child: const Text('Clear'),
+      ),
+      FilledButton(
+        onPressed: () => Navigator.pop(context, _controller.text.trim()),
+        child: const Text('Save note'),
       ),
     ],
   );

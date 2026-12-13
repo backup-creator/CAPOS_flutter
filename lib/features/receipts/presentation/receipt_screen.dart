@@ -23,6 +23,7 @@ class ReceiptScreen extends StatefulWidget {
     required this.storeSettings,
     required this.printerSettings,
     required this.printController,
+    required this.cloudMode,
     required this.onVoidSale,
     this.onlineActionsAvailable,
     this.onRefundSale,
@@ -36,6 +37,7 @@ class ReceiptScreen extends StatefulWidget {
   final Map<String, dynamic> storeSettings;
   final Map<String, dynamic> printerSettings;
   final PosPrintController printController;
+  final bool cloudMode;
   final bool Function()? onlineActionsAvailable;
   final Future<Map<String, dynamic>?> Function(
     Map<String, dynamic> receipt,
@@ -123,10 +125,7 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
       'Order #$orderNumber',
       'Receipt: ${_receipt['receipt_no'] ?? sale['order_number'] ?? 'Offline'}',
       '--------------------------------',
-      for (final entry in items.whereType<Map>())
-        '${entry['quantity']} x ${entry['product_name']}\n  PHP ${_money(entry['line_total'])}'
-            '${_number(entry['line_discount_centavos']) > 0 ? '\n  Line discount PHP ${_money(_number(entry['line_discount_centavos']) / 100)}' : ''}'
-            '${_number(entry['allocated_cart_discount_centavos']) > 0 ? '\n  Cart discount PHP ${_money(_number(entry['allocated_cart_discount_centavos']) / 100)}' : ''}',
+      for (final entry in items.whereType<Map>()) _receiptItemText(entry),
       '--------------------------------',
       'Subtotal       PHP ${_money(sale['subtotal'])}',
       if (_number(sale['discount_amount']) > 0)
@@ -161,6 +160,16 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
       '${widget.settings['receipt_footer_note'] ?? 'Thank you for supporting local!'}',
     ];
     return lines.join('\n');
+  }
+
+  String _receiptItemText(Map entry) {
+    final note = '${entry['item_note'] ?? ''}'.trim();
+    final lineDiscount = _number(entry['line_discount_centavos']);
+    final cartDiscount = _number(entry['allocated_cart_discount_centavos']);
+    return '${entry['quantity']} x ${entry['product_name']}\n  PHP ${_money(entry['line_total'])}'
+        '${note.isEmpty ? '' : '\n  Note: $note'}'
+        '${lineDiscount > 0 ? '\n  Line discount PHP ${_money(lineDiscount / 100)}' : ''}'
+        '${cartDiscount > 0 ? '\n  Cart discount PHP ${_money(cartDiscount / 100)}' : ''}';
   }
 
   String _paymentText() {
@@ -514,7 +523,11 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
                       SizedBox(
                         width: double.infinity,
                         child: OutlinedButton.icon(
-                          onPressed: _refunding ? null : _refundSale,
+                          onPressed:
+                              _refunding ||
+                                  widget.onlineActionsAvailable?.call() == false
+                              ? null
+                              : _refundSale,
                           icon: const Icon(Icons.currency_exchange),
                           label: Text(
                             _refunding ? 'Refunding…' : 'Refund items',
@@ -522,6 +535,29 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
                         ),
                       ),
                     ],
+                    if (widget.cloudMode &&
+                        widget.onlineActionsAvailable?.call() == false)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: AppColors.warningSoft,
+                            borderRadius: BorderRadius.circular(
+                              AppRadius.control,
+                            ),
+                            border: Border.all(color: AppColors.warning),
+                          ),
+                          child: const Text(
+                            'Refunds require an active internet connection and are not queued for offline sync.',
+                            style: TextStyle(
+                              color: AppColors.inkPrimary,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
                   ],
                   for (final settlement in _pendingSettlements)
                     if (widget.onConfirmRefundSettlement != null) ...[

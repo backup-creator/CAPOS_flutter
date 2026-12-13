@@ -88,7 +88,7 @@ void main() {
 
       final database = await PosDatabase.open(databasePath: databasePath);
       addTearDown(database.close);
-      expect(await database.db.getVersion(), 16);
+      expect(await database.db.getVersion(), 17);
       expect((await database.storeSettings())!['tax_regime'], 'VAT_REGISTERED');
       expect(
         await database.db.query(

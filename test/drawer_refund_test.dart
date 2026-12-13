@@ -73,7 +73,7 @@ void main() {
 
       final database = await PosDatabase.open(databasePath: databasePath);
       addTearDown(database.close);
-      expect(await database.db.getVersion(), 16);
+      expect(await database.db.getVersion(), 17);
       expect(
         (await database.drawerMovements('closed-legacy'))
             .single['amount_centavos'],
@@ -198,7 +198,7 @@ void main() {
 
       final database = await PosDatabase.open(databasePath: databasePath);
       addTearDown(database.close);
-      expect(await database.db.getVersion(), 16);
+      expect(await database.db.getVersion(), 17);
       final migrated = (await database.drawerMovements('migrated-shift'))
           .single;
       expect(migrated['id'], 42);

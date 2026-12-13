@@ -85,6 +85,28 @@ void main() {
     expect(resolveRemoteStoreSelection(stores, 'branch-two'), 'branch-two');
   });
 
+  test('authorized store metadata is parsed and old payloads remain valid', () {
+    final stores = authorizedStoresFromLogin({
+      'stores': [
+        {
+          'store_uuid': 'branch-one',
+          'name': 'Branch One',
+          'tenant_uuid': 'workspace-one',
+          'tenant_name': 'Coffee Workspace',
+          'is_child_workspace': true,
+        },
+        {'store_uuid': 'branch-two', 'name': 'Branch Two'},
+      ],
+    });
+
+    expect(stores.first.tenantUuid, 'workspace-one');
+    expect(stores.first.tenantName, 'Coffee Workspace');
+    expect(stores.first.isChildWorkspace, isTrue);
+    expect(stores.last.tenantName, isNull);
+    expect(stores.last.isChildWorkspace, isFalse);
+    expect(stores.first.toJson()['tenant_name'], 'Coffee Workspace');
+  });
+
   testWidgets('multi-store picker displays selectable store cards', (
     tester,
   ) async {
@@ -107,6 +129,8 @@ void main() {
                           AuthorizedRemoteStore(
                             uuid: 'branch-two',
                             name: 'Branch Two',
+                            tenantName: 'Coffee Workspace',
+                            isChildWorkspace: true,
                           ),
                         ],
                       ),
@@ -126,6 +150,7 @@ void main() {
     expect(find.text('Select a store'), findsOneWidget);
     expect(find.text('Branch One'), findsOneWidget);
     expect(find.text('Branch Two'), findsOneWidget);
+    expect(find.text('Workspace · Coffee Workspace'), findsOneWidget);
 
     await tester.tap(find.text('Branch Two'));
     await tester.pumpAndSettle();

@@ -110,7 +110,7 @@ class PosDatabase {
 
   static Future<Database> _openDatabase(String filePath) => openDatabase(
     filePath,
-    version: 16,
+    version: 17,
     onCreate: (database, version) async {
       await _createContractTables(database);
       await database.execute('''
@@ -127,6 +127,7 @@ class PosDatabase {
             name TEXT NOT NULL,
             slug TEXT NOT NULL,
             sort_order INTEGER NOT NULL,
+            color TEXT,
             json TEXT NOT NULL
           )
         ''');
@@ -251,6 +252,7 @@ class PosDatabase {
         }
         await _createLoyaltyPointSyncTable(database);
       }
+      if (oldVersion < 17) await _upgradePhaseTwelve(database);
     },
   );
 
@@ -1119,6 +1121,30 @@ class PosDatabase {
 
   static Future<void> _upgradePhaseEleven(DatabaseExecutor database) =>
       _createPhaseElevenTables(database);
+
+  static Future<void> _upgradePhaseTwelve(DatabaseExecutor database) async {
+    if (!await _tableExists(database, 'categories')) return;
+    final columns = await database.rawQuery('PRAGMA table_info(categories)');
+    if (columns.any((column) => column['name'] == 'color')) return;
+    await database.execute('ALTER TABLE categories ADD COLUMN color TEXT');
+    final rows = await database.query('categories', columns: ['id', 'json']);
+    for (final row in rows) {
+      final decoded = jsonDecode(row['json']! as String);
+      if (decoded is! Map) continue;
+      final category = Map<String, dynamic>.from(decoded);
+      final color = category['color'];
+      await database.update(
+        'categories',
+        {
+          'color': color is String && color.trim().isNotEmpty
+              ? color.trim()
+              : null,
+        },
+        where: 'id = ?',
+        whereArgs: [row['id']],
+      );
+    }
+  }
 
   static Future<void> _createLoyaltyPointSyncTable(
     DatabaseExecutor database,
@@ -2026,12 +2052,18 @@ class PosDatabase {
         'json': jsonEncode(storeSettings),
       });
       for (final value in _maps(data['categories'])) {
+        final rawColor = value['color'];
+        final color = rawColor is String && rawColor.trim().isNotEmpty
+            ? rawColor.trim()
+            : null;
+        final category = <String, dynamic>{...value, 'color': color};
         await transaction.insert('categories', {
-          'id': value['id'],
-          'name': value['name'] ?? '',
-          'slug': value['slug'] ?? '',
-          'sort_order': value['sort_order'] ?? 0,
-          'json': jsonEncode(value),
+          'id': category['id'],
+          'name': category['name'] ?? '',
+          'slug': category['slug'] ?? '',
+          'sort_order': category['sort_order'] ?? 0,
+          'color': color,
+          'json': jsonEncode(category),
         });
       }
       for (final value in _maps(data['products'])) {
@@ -3001,7 +3033,7 @@ class PosDatabase {
       final version = Sqflite.firstIntValue(
         await verificationDb.rawQuery('PRAGMA user_version'),
       );
-      if (version == null || version < 5 || version > 16) {
+      if (version == null || version < 5 || version > 17) {
         throw FormatException(
           'Unsupported CA-POS database version: ${version ?? 'unknown'}.',
         );
@@ -3436,13 +3468,18 @@ class PosDatabase {
       'categories',
       orderBy: 'sort_order, name COLLATE NOCASE',
     );
-    return rows
-        .map(
-          (row) => Map<String, dynamic>.from(
-            jsonDecode(row['json']! as String) as Map,
-          ),
-        )
-        .toList();
+    return rows.map((row) {
+      final category = Map<String, dynamic>.from(
+        jsonDecode(row['json']! as String) as Map,
+      );
+      final color = row['color'];
+      if (color is String && color.trim().isNotEmpty) {
+        category['color'] = color.trim();
+      } else {
+        category['color'] = _optionalText(category['color']);
+      }
+      return category;
+    }).toList();
   }
 
   Future<Map<String, dynamic>> saveCategory(Map<String, dynamic> input) async {
@@ -3479,11 +3516,19 @@ class PosDatabase {
         'slug': existing['slug'] ?? _slugify(name, id),
         'sort_order': sortOrder,
       };
+      final rawColor = input.containsKey('color')
+          ? input['color']
+          : existing['color'];
+      final color = rawColor is String && rawColor.trim().isNotEmpty
+          ? rawColor.trim()
+          : null;
+      category['color'] = color;
       await transaction.insert('categories', {
         'id': id,
         'name': name,
         'slug': category['slug'],
         'sort_order': sortOrder,
+        'color': color,
         'json': jsonEncode(category),
       }, conflictAlgorithm: ConflictAlgorithm.replace);
       return category;

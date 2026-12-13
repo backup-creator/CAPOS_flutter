@@ -392,6 +392,8 @@ class EscPosReceiptBuilder {
             ? '${wrappedName[index].padRight(nameWidth)} $price'
             : wrappedName[index],
     ];
+    final note = '${item['item_note'] ?? ''}'.trim();
+    if (note.isNotEmpty) result.addAll(_wrap('  Note: $note', columns));
     final lineDiscount = _number(item['line_discount_centavos']);
     final cartDiscount = _number(item['allocated_cart_discount_centavos']);
     if (lineDiscount > 0) {
@@ -589,6 +591,7 @@ class EscPosReceiptBuilder {
   String _tenderLabel(String method) => switch (method.toLowerCase()) {
     'gcash' => 'GCASH',
     'maya' => 'MAYA',
+    'bank_transfer' => 'BANK TRANSFER',
     'loyalty_points' => 'LOYALTY POINTS',
     _ => method.toUpperCase(),
   };

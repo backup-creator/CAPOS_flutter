@@ -43,7 +43,7 @@ void main() {
 
     final database = await PosDatabase.open(databasePath: databasePath);
     addTearDown(database.close);
-    expect(await database.db.getVersion(), 16);
+    expect(await database.db.getVersion(), 17);
     final settings = (await database.db.query('store_settings')).single;
     expect(settings['json'], '{"kept":true}');
     expect(settings['printer_enabled'], 0);

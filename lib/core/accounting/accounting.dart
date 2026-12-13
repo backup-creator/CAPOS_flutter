@@ -19,6 +19,14 @@ enum StockDisposition { restock, damaged }
 
 enum TaxRegime { vatRegistered, nonVat, percentageTax }
 
+String paymentMethodApiCode(TenderMethod method) => switch (method) {
+  TenderMethod.cash => 'cash',
+  TenderMethod.gcash => 'gcash',
+  TenderMethod.maya => 'maya',
+  TenderMethod.bank => 'bank_transfer',
+  TenderMethod.loyaltyPoints => 'loyalty_points',
+};
+
 int centsFromPesos(num amount) => (amount * 100).round();
 
 double pesosFromCents(int cents) => cents / 100;

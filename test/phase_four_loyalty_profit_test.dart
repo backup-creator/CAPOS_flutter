@@ -20,7 +20,7 @@ void main() {
     _testPublicKey = await _testKeyPair.extractPublicKey();
   });
 
-  test('v11 database upgrades to v14 without losing rows', () async {
+  test('v11 database upgrades to v17 without losing rows', () async {
     final directory = await Directory.systemTemp.createTemp('ca_pos_v11_');
     addTearDown(() => directory.delete(recursive: true));
     final dbPath = '${directory.path}${Platform.pathSeparator}legacy.db';
@@ -82,7 +82,7 @@ void main() {
     expect(
       (await database.db.rawQuery('PRAGMA user_version'))
           .single['user_version'],
-      16,
+      17,
     );
     final migratedProduct = (await database.db.query('products')).single;
     expect(migratedProduct['id'], 7);

@@ -14,10 +14,10 @@ void main() {
   });
 
   test(
-    'PosDatabase initializes and opens schema v14 with SQLite FFI',
+    'PosDatabase initializes and opens schema v17 with SQLite FFI',
     () async {
       final database = await _newDatabase();
-      expect(await database.db.getVersion(), 16);
+      expect(await database.db.getVersion(), 17);
       expect(
         await database.db.rawQuery(
           "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'stock_movements'",
@@ -100,7 +100,7 @@ void main() {
     );
     expect(
       (await database.db.rawQuery('PRAGMA user_version')).first.values.first,
-      16,
+      17,
     );
     expect(
       await database.db.rawQuery(

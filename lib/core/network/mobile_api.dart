@@ -9,6 +9,49 @@ import '../models/offline_sale.dart';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
+Map<String, dynamic> serializeMobileRefundPayload({
+  required String id,
+  required String originalSaleId,
+  required String refundShiftId,
+  required int totalRefundCentavos,
+  required String reason,
+  required int authorizedByUserId,
+  required String authorizedByRole,
+  required List<Map<String, dynamic>> items,
+  required List<Map<String, dynamic>> settlements,
+}) {
+  final refundItems = items.map((item) {
+    final disposition =
+        '${item['stock_disposition'] ?? item['stockDisposition'] ?? ''}'
+            .toUpperCase();
+    if (!{'RESTOCK', 'DAMAGED'}.contains(disposition)) {
+      throw ArgumentError.value(disposition, 'stock_disposition');
+    }
+
+    return <String, dynamic>{
+      'sale_item_id': item['sale_item_id'],
+      if (item['product_id'] != null) 'product_id': item['product_id'],
+      if (item['variant_id'] != null) 'variant_id': item['variant_id'],
+      'quantity': item['quantity'],
+      'refund_amount_centavos': item['refund_amount_centavos'],
+      'stock_disposition': disposition,
+      if (item['is_open_price'] == true) 'is_open_price': true,
+    };
+  }).toList();
+
+  return {
+    'id': id,
+    'original_sale_id': originalSaleId,
+    'refund_shift_id': refundShiftId,
+    'total_refund_centavos': totalRefundCentavos,
+    'reason': reason,
+    'authorized_by_user_id': authorizedByUserId,
+    'authorized_by_role': authorizedByRole,
+    'refund_items': refundItems,
+    'settlements': settlements,
+  };
+}
+
 abstract interface class PosRemoteDataSource {
   Uri get serverOrigin;
 
