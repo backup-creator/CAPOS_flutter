@@ -31,6 +31,7 @@ import '../../operations/presentation/pin_pad_dialog.dart';
 import '../../operations/presentation/shift_pin_amount_dialog.dart';
 import '../../printing/presentation/thermal_print_button.dart';
 import '../../receipts/presentation/receipt_screen.dart';
+import 'dashboard_screen.dart';
 import '../../../theme/app_theme.dart';
 
 class HomeScreen extends ConsumerStatefulWidget {
@@ -102,6 +103,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   String? _tableLabel;
   int _tab = 0;
   int _pending = 0;
+  int _lowStockCount = 0;
+  Map<String, dynamic> _subscription = {};
+  String? _lastCloudRefresh;
   Future<bool>? _activeSalesSync;
 
   PosRemoteDataSource get _api => ref.read(posRemoteDataSourceProvider);
@@ -239,6 +243,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         _db.appData('cumulative_grand_total'),
         _db.cartVoidLogs(),
         _db.parkedOrders(),
+        _db.lowStockProducts(),
+        _db.appData('last_bootstrap_at'),
+        _db.appData('subscription'),
       ]);
       if (!mounted) return;
       final storeSettings = values[11] as Map<String, dynamic>?;
@@ -263,6 +270,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         _cumulativeGrandTotal = _number(cumulative?['value']);
         _cartVoidLogs = values[13] as List<Map<String, dynamic>>;
         _parkedOrders = values[14] as List<Map<String, dynamic>>;
+        _lowStockCount = (values[15] as List<Map<String, dynamic>>).length;
+        final lastBootstrap = values[16] as Map<String, dynamic>?;
+        _lastCloudRefresh = lastBootstrap?['value']?.toString();
+        _subscription =
+            (values[17] as Map<String, dynamic>?) ?? <String, dynamic>{};
         _localMode = localProfile != null;
         _remoteStoreUuid = remoteStoreUuid;
         _authorizedRemoteStores = authorizedRemoteStores;
@@ -568,6 +580,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       );
       if (!mounted) return;
       FocusManager.instance.primaryFocus?.unfocus();
+      if (target == '/dashboard') {
+        setState(() => _tab = 2);
+        return;
+      }
       await _refreshAfterAdminPortal();
     } on DioException catch (error) {
       if (!mounted) return;
@@ -627,6 +643,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     Navigator.of(drawerContext).pop();
     await Future<void>.delayed(Duration.zero);
     if (!mounted) return;
+    if (target == '/dashboard') {
+      setState(() => _tab = 2);
+      return;
+    }
     if (target == '/settings') {
       await _openLocalBackoffice(
         initialSection: LocalBackofficeSection.settings,
@@ -654,7 +674,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           );
           return;
         case '/reports':
-        case '/dashboard':
           await _showLocalOperationsSummary();
           return;
       }
@@ -739,7 +758,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       builder: (dialogContext) => AlertDialog(
         title: const Text('Local Day / Shift Summary'),
         content: SizedBox(
-          width: 440,
+          width: double.infinity,
           child: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -4326,10 +4345,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                         onTap: () => _selectAdminTarget(context, item.$2),
                       ),
                   ] else ...[
-                    const ListTile(
-                      leading: Icon(Icons.admin_panel_settings_outlined),
-                      title: Text('Admin Portal'),
-                      enabled: false,
+                    ListTile(
+                      leading: const Icon(Icons.admin_panel_settings_outlined),
+                      title: const Text('Admin Portal'),
+                      subtitle: const Text(
+                        'Full web reporting and workspace tools',
+                      ),
+                      onTap: () {
+                        Navigator.of(context).pop();
+                        _openAdminPortal('/dashboard');
+                      },
                     ),
                     for (final item in const [
                       ('Dashboard', '/dashboard', Icons.dashboard_outlined),
@@ -4434,23 +4459,55 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                         ),
                       ],
                     ),
-                  Expanded(child: _tab == 0 ? _posView() : _historyView()),
+                  Expanded(
+                    child: switch (_tab) {
+                      0 => _posView(),
+                      1 => _historyView(),
+                      _ => DashboardScreen(
+                        tenant: _tenant,
+                        entitlements: _entitlements,
+                        subscription: _subscription,
+                        storeSettings: _storeSettings,
+                        activeStoreUuid: _remoteStoreUuid,
+                        businessDay: _day,
+                        currentShift: _shift,
+                        lowStockCount: _lowStockCount,
+                        pendingOfflineSales: _pending,
+                        standalone: _localMode,
+                        online: _online,
+                        lastCloudRefresh: _lastCloudRefresh,
+                        onOpenAdminPortal: !_localMode && _online
+                            ? () => _openAdminPortal('/reports')
+                            : null,
+                      ),
+                    },
+                  ),
                 ],
               ),
-              if (_locked) _lockScreen(),
+              if (_locked && _tab != 2) _lockScreen(),
             ],
           ),
           bottomNavigationBar: NavigationBar(
-            selectedIndex: _tab,
-            onDestinationSelected: (index) => setState(() => _tab = index),
+            selectedIndex: _tab == 2 ? 0 : _tab + 1,
+            onDestinationSelected: (index) => setState(
+              () => _tab = switch (index) {
+                0 => 2,
+                1 => 0,
+                _ => 1,
+              },
+            ),
             destinations: const [
+              NavigationDestination(
+                icon: Icon(Icons.dashboard_outlined),
+                label: 'Dashboard',
+              ),
               NavigationDestination(
                 icon: Icon(Icons.storefront_outlined),
                 label: 'POS',
               ),
               NavigationDestination(
                 icon: Icon(Icons.receipt_long_outlined),
-                label: 'Receipts / Sales',
+                label: 'Receipts',
               ),
             ],
           ),
@@ -4463,9 +4520,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final semantic =
         Theme.of(context).extension<PosSemanticColors>() ??
         PosSemanticColors.locked;
-    final daySales = _number(
-      _day?['net_sales'] ?? _day?['live_totals']?['net_sales'],
-    );
+    final daySales = DashboardScreen.netSales(_day);
     final cashierName = '${_shift?['cashier_name'] ?? ''}'.trim();
     final statusItems = <Widget>[
       _statusPill(

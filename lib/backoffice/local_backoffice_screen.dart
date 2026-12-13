@@ -1065,26 +1065,34 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
         : Future.value(const <String, dynamic>{}),
     builder: (context, snapshot) {
       if (!_isPro) {
-        return const Card(
+        return Card(
           child: ListTile(
-            title: Text('Estimated gross profit · CA-POS Pro'),
-            subtitle: Text('Upgrade to view historical Ginansya reports.'),
+            title: Text(
+              widget.standalone
+                  ? 'Estimated gross profit · CA-POS Pro'
+                  : 'Estimated gross profit · Local Device Receipts Only',
+            ),
+            subtitle: Text(
+              widget.standalone
+                  ? 'Upgrade to view historical Ginansya reports.'
+                  : 'Cloud mode uses receipts stored on this device only; this is not tenant-wide Cloud analytics. Upgrade to view historical Ginansya reports.',
+            ),
           ),
         );
       }
       if (snapshot.hasError) {
         return Card(
           child: ListTile(
-            title: const Text('Estimated gross profit'),
+            title: Text(_profitReportTitle),
             subtitle: Text('Report could not be loaded: ${snapshot.error}'),
           ),
         );
       }
       final report = snapshot.data;
       if (report == null) {
-        return const Card(
+        return Card(
           child: ListTile(
-            title: Text('Estimated gross profit'),
+            title: Text(_profitReportTitle),
             subtitle: LinearProgressIndicator(),
           ),
         );
@@ -1096,9 +1104,15 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                'Estimated gross profit',
+                _profitReportTitle,
                 style: Theme.of(context).textTheme.titleMedium,
               ),
+              if (!widget.standalone) ...[
+                const SizedBox(height: 4),
+                const Text(
+                  'Cloud mode · Local Device Receipts Only. This is not tenant-wide Cloud analytics.',
+                ),
+              ],
               const SizedBox(height: 8),
               Text(
                 '₱${_money(_number(report['estimated_profit_centavos']) / 100)}',
@@ -1116,6 +1130,10 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
       );
     },
   );
+
+  String get _profitReportTitle => widget.standalone
+      ? 'Estimated gross profit'
+      : 'Estimated gross profit · Local Device Receipts Only';
 
   Widget _lowStockReportCard() => FutureBuilder<List<Map<String, dynamic>>>(
     future: _isPro

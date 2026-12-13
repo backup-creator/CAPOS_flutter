@@ -2036,6 +2036,9 @@ class PosDatabase {
       }
       for (final value in _maps(data['products'])) {
         final product = Map<String, dynamic>.from(value)..remove('image_blob');
+        product['reorder_level'] =
+            _nullableNumber(product['reorder_level']) ??
+            _nullableNumber(product['low_stock_threshold']);
         await transaction.insert('products', {
           'id': product['id'],
           'category_id': product['category_id'],
@@ -2044,6 +2047,7 @@ class PosDatabase {
           'barcode': product['barcode'],
           'stock_qty': _number(product['stock_qty']),
           'selling_price': _number(product['selling_price']),
+          'reorder_level': product['reorder_level'],
           'image_blob': product['id'] is int
               ? priorProductImages[product['id'] as int]
               : null,
@@ -2142,6 +2146,13 @@ class PosDatabase {
         await transaction.insert('local_profile', {
           'id': 1,
           'json': jsonEncode(localProfile),
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
+      } else {
+        await transaction.insert('app_data', {
+          'key': 'last_bootstrap_at',
+          'json': jsonEncode({
+            'value': DateTime.now().toUtc().toIso8601String(),
+          }),
         }, conflictAlgorithm: ConflictAlgorithm.replace);
       }
     });

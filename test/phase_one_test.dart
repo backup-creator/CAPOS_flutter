@@ -71,6 +71,38 @@ void main() {
   });
 
   group('Phase 1 SQLite operations', () {
+    test('Cloud low_stock_threshold hydrates into the reorder level', () async {
+      final database = await _newDatabase();
+      await database.hydrate({
+        'tenant': {'name': 'Cloud Store'},
+        'entitlements': {},
+        'receipt_settings': {},
+        'store_settings': {'store_name': 'Cloud Store'},
+        'categories': [],
+        'products': [
+          {
+            'id': 42,
+            'name': 'Low Stock Cloud Item',
+            'stock_qty': 3,
+            'selling_price': 20,
+            'track_inventory': true,
+            'is_active': true,
+            'low_stock_threshold': 5,
+          },
+        ],
+        'staff': [],
+        'loyalty_program': null,
+        'loyalty_customers': [],
+        'business_day': null,
+        'current_shift': null,
+      });
+
+      expect((await database.productById(42))?['reorder_level'], 5.0);
+      expect((await database.lowStockProducts()).map((item) => item['name']), [
+        'Low Stock Cloud Item',
+      ]);
+    });
+
     test('upgrades v4 without losing receipts or queued sales', () async {
       final directory = await Directory.systemTemp.createTemp(
         'ca_pos_v4_migration_',
