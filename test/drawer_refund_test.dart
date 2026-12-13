@@ -73,7 +73,7 @@ void main() {
 
       final database = await PosDatabase.open(databasePath: databasePath);
       addTearDown(database.close);
-      expect(await database.db.getVersion(), 15);
+      expect(await database.db.getVersion(), 16);
       expect(
         (await database.drawerMovements('closed-legacy'))
             .single['amount_centavos'],
@@ -89,6 +89,7 @@ void main() {
           'sale_refunds',
           'sale_refund_items',
           'refund_settlements',
+          'loyalty_transaction_sync',
         ]),
       );
       final snapshot = await database.db.query(
@@ -197,7 +198,7 @@ void main() {
 
       final database = await PosDatabase.open(databasePath: databasePath);
       addTearDown(database.close);
-      expect(await database.db.getVersion(), 15);
+      expect(await database.db.getVersion(), 16);
       final migrated = (await database.drawerMovements('migrated-shift'))
           .single;
       expect(migrated['id'], 42);

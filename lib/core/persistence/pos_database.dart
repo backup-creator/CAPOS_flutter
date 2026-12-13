@@ -109,7 +109,7 @@ class PosDatabase {
 
   static Future<Database> _openDatabase(String filePath) => openDatabase(
     filePath,
-    version: 15,
+    version: 16,
     onCreate: (database, version) async {
       await _createContractTables(database);
       await database.execute('''
@@ -244,6 +244,12 @@ class PosDatabase {
       if (oldVersion < 13) await _upgradePhaseNine(database);
       if (oldVersion < 14) await _upgradePhaseTen(database);
       if (oldVersion < 15) await _upgradePhaseEleven(database);
+      if (oldVersion < 16) {
+        if (!await _tableExists(database, 'loyalty_transactions')) {
+          await _createPhaseEightTables(database);
+        }
+        await _createLoyaltyPointSyncTable(database);
+      }
     },
   );
 
@@ -918,6 +924,7 @@ class PosDatabase {
         SELECT RAISE(ABORT, 'Loyalty transactions are append-only.');
       END
     ''');
+    await _createLoyaltyPointSyncTable(database);
 
     if (await _tableExists(database, 'products')) {
       final productColumns = (await database.rawQuery(
@@ -1111,6 +1118,30 @@ class PosDatabase {
 
   static Future<void> _upgradePhaseEleven(DatabaseExecutor database) =>
       _createPhaseElevenTables(database);
+
+  static Future<void> _createLoyaltyPointSyncTable(
+    DatabaseExecutor database,
+  ) async {
+    await database.execute('''
+      CREATE TABLE IF NOT EXISTS loyalty_transaction_sync (
+        event_key TEXT PRIMARY KEY REFERENCES loyalty_transactions(event_key),
+        status TEXT NOT NULL DEFAULT 'pending'
+          CHECK(status IN ('pending', 'synced'))
+      )
+    ''');
+    await database.execute('''
+      INSERT OR IGNORE INTO loyalty_transaction_sync (event_key, status)
+      SELECT event_key, 'pending' FROM loyalty_transactions
+    ''');
+    await database.execute('''
+      CREATE TRIGGER IF NOT EXISTS loyalty_transactions_queue_sync
+      AFTER INSERT ON loyalty_transactions
+      BEGIN
+        INSERT OR IGNORE INTO loyalty_transaction_sync (event_key, status)
+        VALUES (NEW.event_key, 'pending');
+      END
+    ''');
+  }
 
   static String _generateSecureUuidV4() {
     final random = Random.secure();
@@ -2839,7 +2870,7 @@ class PosDatabase {
       final version = Sqflite.firstIntValue(
         await verificationDb.rawQuery('PRAGMA user_version'),
       );
-      if (version == null || version < 5 || version > 15) {
+      if (version == null || version < 5 || version > 16) {
         throw FormatException(
           'Unsupported CA-POS database version: ${version ?? 'unknown'}.',
         );
@@ -2861,6 +2892,7 @@ class PosDatabase {
         'local_profile',
         'store_settings',
         if (version >= 15) 'app_store_identity',
+        if (version >= 16) 'loyalty_transaction_sync',
         'receipts',
         'pos_sequences',
         'cart_void_logs',
@@ -4516,6 +4548,40 @@ class PosDatabase {
       orderBy: 'name COLLATE NOCASE',
     );
     return rows.map(Map<String, dynamic>.from).toList();
+  }
+
+  Future<List<Map<String, dynamic>>> pendingLoyaltyPointTransactions() async =>
+      db.rawQuery('''
+        SELECT t.event_key, t.customer_id, t.sale_id, t.refund_id,
+               t.transaction_type, t.points_delta, t.balance_after,
+               t.authorized_by_user_id, t.authorized_by_role, t.reason,
+               c.name AS customer_name, c.phone AS customer_phone
+        FROM loyalty_transaction_sync s
+        JOIN loyalty_transactions t ON t.event_key = s.event_key
+        LEFT JOIN customers c ON c.id = t.customer_id
+        WHERE s.status = 'pending'
+          AND (
+            t.sale_id IS NULL OR NOT EXISTS (
+              SELECT 1 FROM offline_sales_queue q
+              WHERE q.client_sale_id = t.sale_id AND q.status = 'pending'
+            )
+          )
+        ORDER BY t.id
+      ''');
+
+  Future<void> markLoyaltyPointTransactionsSynced(
+    Iterable<String> eventKeys,
+  ) async {
+    for (final eventKey in eventKeys) {
+      final normalized = eventKey.trim();
+      if (normalized.isEmpty) continue;
+      await db.update(
+        'loyalty_transaction_sync',
+        {'status': 'synced'},
+        where: "event_key = ? AND status = 'pending'",
+        whereArgs: [normalized],
+      );
+    }
   }
 
   Future<Map<String, dynamic>> savePointsCustomer({

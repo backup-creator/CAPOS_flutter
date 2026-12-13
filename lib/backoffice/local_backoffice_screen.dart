@@ -43,6 +43,7 @@ class LocalBackofficeScreen extends StatefulWidget {
     required this.standalone,
     required this.storeName,
     required this.onThemeChanged,
+    this.onAdjustLoyaltyPoints,
     this.initialSection = LocalBackofficeSection.products,
     super.key,
   });
@@ -53,6 +54,8 @@ class LocalBackofficeScreen extends StatefulWidget {
   final bool standalone;
   final String storeName;
   final ValueChanged<String> onThemeChanged;
+  final Future<bool> Function(Map<String, dynamic> adjustment)?
+  onAdjustLoyaltyPoints;
   final LocalBackofficeSection initialSection;
 
   @override
@@ -642,14 +645,17 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
     );
     if (!mounted || result == null) return;
     try {
-      await _db.adjustCustomerLoyaltyPoints(
-        customerId: result['customer_id'] as String,
-        adjustmentId: const Uuid().v4(),
-        pointsDelta: result['points_delta'] as int,
-        authorizedBy: authorizer,
-        reason: result['reason'] as String,
-      );
-      if (!mounted) return;
+      final callback = widget.onAdjustLoyaltyPoints;
+      if (callback == null) {
+        _notify('Requires internet connection');
+        return;
+      }
+      final adjusted = await callback({
+        ...result,
+        'adjustment_id': const Uuid().v4(),
+        'authorized_by': authorizer,
+      });
+      if (!mounted || !adjusted) return;
       _notify('Points adjustment recorded.');
     } catch (error) {
       if (!mounted) return;

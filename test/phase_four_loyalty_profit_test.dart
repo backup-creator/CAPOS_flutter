@@ -82,7 +82,7 @@ void main() {
     expect(
       (await database.db.rawQuery('PRAGMA user_version'))
           .single['user_version'],
-      15,
+      16,
     );
     final migratedProduct = (await database.db.query('products')).single;
     expect(migratedProduct['id'], 7);
@@ -202,6 +202,18 @@ void main() {
         )).map((row) => row['tender_method']),
         contains('LOYALTY_POINTS'),
       );
+      expect(await database.pendingLoyaltyPointTransactions(), isEmpty);
+      await database.markSynced({
+        'sales': [
+          {'client_sale_id': 'points-sale'},
+        ],
+      });
+      final pendingPoints = await database.pendingLoyaltyPointTransactions();
+      expect(pendingPoints.map((row) => row['points_delta']), [-2, 9]);
+      await database.markLoyaltyPointTransactionsSynced([
+        '${pendingPoints.first['event_key']}',
+      ]);
+      expect(await database.pendingLoyaltyPointTransactions(), hasLength(1));
 
       await database.voidReceipt(
         clientSaleId: 'points-sale',

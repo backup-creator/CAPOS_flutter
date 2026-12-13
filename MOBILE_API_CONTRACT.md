@@ -870,6 +870,8 @@ exists:
 Existing customers are returned as stored; quick-add does not overwrite their
 name or loyalty balances.
 
+These stamp-customer routes do not require a `store_uuid` parameter.
+
 ## 5. Sales synchronization and receipt
 
 ### `POST /api/v1/mobile/sales/sync`
@@ -1187,6 +1189,63 @@ If the sale has a loyalty customer, both top-level `loyalty` and
 Otherwise both are `null`. `payment_breakdown` groups the sale's payments by
 method and returns `{method, amount, count}`. `receipt_settings` uses the same
 fields and paper-width rules as the bootstrap receipt settings.
+
+### Online-only V1 actions
+
+Refunds, petty-cash movements, and loyalty-point transactions are sent directly
+to their sync routes while online. The mobile app does not apply the related
+local mutation until the server confirms the submitted item. A connection or
+socket failure aborts the action with `Requires internet connection`.
+
+#### `POST /api/v1/mobile/refunds/sync`
+
+The request contains a non-empty `refunds` array. Each item includes its own
+`store_uuid`, refund and original-sale IDs, refund shift ID, positive
+`total_refund_centavos`, reason, authorizer ID/role, non-empty refund `items`,
+and non-empty `settlements`. Refund items identify the original sale item,
+quantity, refund amount, disposition, and optional product, variant, or
+open-price fields. Settlement amounts must sum to the refund total; each
+settlement includes its ID, refund method, amount, and initial settlement
+state.
+
+Responses include `data.summary` and `data.results[]`; `200 OK` and
+`207 Multi-Status` are possible. The existing top-level `sales/sync` response
+shape is unchanged. Rejected items are surfaced and are not committed locally.
+Settlement state is supplied at
+refund creation. V1 has no separate route to confirm or update a pending refund
+payout after creation; replaying a refund does not update its settlement.
+
+#### `POST /api/v1/mobile/drawer/petty-cash/sync`
+
+The request contains a non-empty `movements` array. Each movement includes its
+own `store_uuid`, ID, open `shift_id`, movement type
+(`PETTY_CASH_IN` or `PETTY_CASH_OUT`), non-zero integer
+`amount_centavos`, authorizer ID/role, and reason. Cash-in values are positive;
+cash-out values are negative.
+
+Responses include `data.summary` and `data.results[]` with `200 OK` or
+`207 Multi-Status`. Rejected items are reported and not written to the local
+drawer ledger.
+
+#### `POST /api/v1/mobile/loyalty/points/sync`
+
+The request includes the active `store_uuid` at the top level and a non-empty
+`transactions` array. Each transaction has an idempotent `event_key`,
+customer ID, transaction type (`EARN`, `REDEEM`, `VOID_REVERSAL`,
+`REFUND_CLAWBACK`, or `MANUAL_ADJUST`), non-zero points delta, and
+`balance_after`. Customer name/phone, sale/refund IDs, authorizer ID/role, and
+reason are optional when applicable. Point events for a queued sale remain
+pending until that sale is accepted; accepted point events are then submitted
+to this endpoint. Points sync can create the server-side customer from the
+provided customer fields; there is no separate mobile points-customer
+lookup/create or checkout-redemption route.
+
+Responses include `data.summary` and `data.results[]`; rejected point events
+remain pending for retry.
+
+Sales are always persisted in the local queue before an online sync attempt.
+An HTTP `429` does not remove a pending sale; the app displays a non-destructive
+quota notice and retries later.
 
 ## 6. Seeded demo accounts and PINs
 

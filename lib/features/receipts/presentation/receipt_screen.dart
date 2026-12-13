@@ -9,6 +9,7 @@ import 'package:share_plus/share_plus.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../../core/persistence/pos_database.dart';
+import '../../../core/network/online_action_policy.dart';
 import '../../../core/printing/pos_printer_transport.dart';
 import '../../printing/presentation/thermal_print_button.dart';
 import '../../operations/presentation/pin_pad_dialog.dart';
@@ -23,6 +24,7 @@ class ReceiptScreen extends StatefulWidget {
     required this.printerSettings,
     required this.printController,
     required this.onVoidSale,
+    this.onlineActionsAvailable,
     this.onRefundSale,
     this.onConfirmRefundSettlement,
     super.key,
@@ -34,6 +36,7 @@ class ReceiptScreen extends StatefulWidget {
   final Map<String, dynamic> storeSettings;
   final Map<String, dynamic> printerSettings;
   final PosPrintController printController;
+  final bool Function()? onlineActionsAvailable;
   final Future<Map<String, dynamic>?> Function(
     Map<String, dynamic> receipt,
     String reason,
@@ -260,6 +263,14 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
 
   Future<void> _refundSale() async {
     if (widget.onRefundSale == null) return;
+    if (widget.onlineActionsAvailable?.call() == false) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(content: Text(requiresInternetConnectionMessage)),
+        );
+      return;
+    }
     final id = '${_receipt['client_sale_id'] ?? sale['client_sale_id'] ?? ''}';
     if (id.isEmpty) return;
     final refundLines = await widget.database.refundableSaleLines(id);
@@ -528,6 +539,20 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
                             'Confirm ${settlement['refund_method']} refund payout · '
                             'PHP ${((settlement['amount_centavos'] as num) / 100).toStringAsFixed(2)}',
                           ),
+                        ),
+                      ),
+                    ],
+                  for (final settlement in _pendingSettlements)
+                    if (widget.onConfirmRefundSettlement == null) ...[
+                      const SizedBox(height: 8),
+                      ListTile(
+                        dense: true,
+                        leading: const Icon(Icons.info_outline),
+                        title: Text(
+                          'Pending ${settlement['refund_method']} refund payout',
+                        ),
+                        subtitle: const Text(
+                          'V1 cannot update payout status after refund creation. Set the correct status when recording the refund.',
                         ),
                       ),
                     ],

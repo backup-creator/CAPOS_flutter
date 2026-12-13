@@ -77,7 +77,7 @@ void main() {
   });
 
   test(
-    'bootstrap, shift, Z-reading, and sales requests include store UUID',
+    'store-scoped sync requests include UUID and stamp routes omit it',
     () async {
       final adapter = _RecordingAdapter();
       final api = MobileApi(
@@ -94,8 +94,29 @@ void main() {
       ]);
       await api.post('shifts/start', data: {'pin': '0000'});
       await api.get('business-day/z-reading-preview');
+      await api.syncRefunds([
+        {'id': 'refund-one'},
+      ]);
+      await api.syncPettyCashMovements([
+        {'id': 'petty-one'},
+      ]);
+      await api.syncLoyaltyPoints([
+        {'event_key': 'points-one'},
+      ]);
+      await api.get(
+        'loyalty/customers',
+        queryParameters: {'search': '09123456789'},
+      );
+      await api.post(
+        'loyalty/customers',
+        data: {
+          'name': 'Customer One',
+          'phone': '09123456789',
+          'privacy_consent': true,
+        },
+      );
 
-      expect(adapter.requests, hasLength(4));
+      expect(adapter.requests, hasLength(9));
       expect(
         adapter.requests[0]['uri'].queryParameters['store_uuid'],
         'branch-uuid-123',
@@ -110,6 +131,33 @@ void main() {
       expect(
         adapter.requests[3]['uri'].queryParameters['store_uuid'],
         'branch-uuid-123',
+      );
+      expect(adapter.requests[4]['uri'].path, '/api/v1/mobile/refunds/sync');
+      final refundBody = jsonDecode(adapter.requests[4]['body']);
+      expect(refundBody['refunds'].single['store_uuid'], 'branch-uuid-123');
+      expect(refundBody.containsKey('store_uuid'), isFalse);
+      expect(
+        adapter.requests[5]['uri'].path,
+        '/api/v1/mobile/drawer/petty-cash/sync',
+      );
+      final pettyBody = jsonDecode(adapter.requests[5]['body']);
+      expect(pettyBody['movements'].single['store_uuid'], 'branch-uuid-123');
+      expect(pettyBody.containsKey('store_uuid'), isFalse);
+      expect(
+        adapter.requests[6]['uri'].path,
+        '/api/v1/mobile/loyalty/points/sync',
+      );
+      expect(
+        jsonDecode(adapter.requests[6]['body'])['store_uuid'],
+        'branch-uuid-123',
+      );
+      expect(
+        adapter.requests[7]['uri'].queryParameters.containsKey('store_uuid'),
+        isFalse,
+      );
+      expect(
+        jsonDecode(adapter.requests[8]['body']).containsKey('store_uuid'),
+        isFalse,
       );
     },
   );

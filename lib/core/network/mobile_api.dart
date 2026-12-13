@@ -32,6 +32,13 @@ abstract interface class PosRemoteDataSource {
     Map<String, dynamic>? queryParameters,
   });
   Future<Map<String, dynamic>> syncSales(List<Map<String, dynamic>> sales);
+  Future<Map<String, dynamic>> syncRefunds(List<Map<String, dynamic>> refunds);
+  Future<Map<String, dynamic>> syncPettyCashMovements(
+    List<Map<String, dynamic>> movements,
+  );
+  Future<Map<String, dynamic>> syncLoyaltyPoints(
+    List<Map<String, dynamic>> transactions,
+  );
 }
 
 class MobileApi implements PosRemoteDataSource {
@@ -65,7 +72,15 @@ class MobileApi implements PosRemoteDataSource {
           if (token != null && token.isNotEmpty) {
             options.headers['Authorization'] = 'Bearer $token';
           }
-          if (options.path != 'api/v1/mobile/auth/login') {
+          final isStampCustomerRoute = options.path.endsWith(
+            '/loyalty/customers',
+          );
+          final embedsStorePerItem =
+              options.path.endsWith('/refunds/sync') ||
+              options.path.endsWith('/drawer/petty-cash/sync');
+          if (options.path != 'api/v1/mobile/auth/login' &&
+              !isStampCustomerRoute &&
+              !embedsStorePerItem) {
             final storeUuid =
                 options.queryParameters['store_uuid']?.toString() ??
                 await _selectedStoreUuidReader();
@@ -317,6 +332,55 @@ class MobileApi implements PosRemoteDataSource {
         'sales': sales.map(sanitizeSalePayload).toList(),
       },
     );
+  }
+
+  @override
+  Future<Map<String, dynamic>> syncRefunds(
+    List<Map<String, dynamic>> refunds,
+  ) async {
+    final storeUuid = await _requireSelectedStoreUuid();
+    return post(
+      'refunds/sync',
+      data: {
+        'refunds': refunds
+            .map((refund) => {...refund, 'store_uuid': storeUuid})
+            .toList(),
+      },
+    );
+  }
+
+  @override
+  Future<Map<String, dynamic>> syncPettyCashMovements(
+    List<Map<String, dynamic>> movements,
+  ) async {
+    final storeUuid = await _requireSelectedStoreUuid();
+    return post(
+      'drawer/petty-cash/sync',
+      data: {
+        'movements': movements
+            .map((movement) => {...movement, 'store_uuid': storeUuid})
+            .toList(),
+      },
+    );
+  }
+
+  @override
+  Future<Map<String, dynamic>> syncLoyaltyPoints(
+    List<Map<String, dynamic>> transactions,
+  ) async {
+    final storeUuid = await _requireSelectedStoreUuid();
+    return post(
+      'loyalty/points/sync',
+      data: {'store_uuid': storeUuid, 'transactions': transactions},
+    );
+  }
+
+  Future<String> _requireSelectedStoreUuid() async {
+    final storeUuid = await selectedStoreUuid();
+    if (storeUuid == null || storeUuid.isEmpty) {
+      throw StateError('Select an authorized store before syncing data.');
+    }
+    return storeUuid;
   }
 }
 

@@ -115,7 +115,7 @@ void main() {
 
       final database = await PosDatabase.open(databasePath: databasePath);
       addTearDown(database.close);
-      expect(await database.db.getVersion(), 15);
+      expect(await database.db.getVersion(), 16);
       expect(await database.db.query('parked_orders'), isEmpty);
       expect(
         (await database.db.query('sale_items')).single['id'],

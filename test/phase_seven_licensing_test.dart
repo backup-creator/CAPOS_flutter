@@ -51,7 +51,7 @@ void main() {
 
       final database = await PosDatabase.open(databasePath: databasePath);
       addTearDown(database.close);
-      expect(await database.db.getVersion(), 15);
+      expect(await database.db.getVersion(), 16);
       final identity = await database.licenseIdentity();
       final storeUuid = '${identity['store_uuid']}';
       expect(storeUuid, matches(RegExp(r'^[0-9a-f-]{36}$')));

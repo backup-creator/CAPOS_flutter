@@ -16,6 +16,8 @@ import 'package:webview_flutter/webview_flutter.dart';
 import '../../../core/accounting/accounting.dart' as accounting;
 import '../../../core/models/remote_store.dart';
 import '../../../core/network/mobile_api.dart';
+import '../../../core/network/online_action_policy.dart';
+import '../../../core/network/queued_sales_sync.dart';
 import '../../../core/printing/pos_printer_transport.dart';
 import '../../../core/persistence/pos_database.dart';
 import '../../../core/providers.dart';
@@ -445,9 +447,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         }
         return request;
       }).toList();
-      final response = await _api.syncSales(payload);
+      final response = await syncQueuedSales(
+        database: _db,
+        api: _api,
+        sales: payload,
+      );
       if (!context.mounted) return false;
-      await _db.markSynced(response);
       final errors = response['errors'];
       final pendingCount = await _db.pendingCount();
       if (!context.mounted) return false;
@@ -466,10 +471,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         );
       }
       await _refresh();
+      await _syncPendingLoyaltyPoints();
       return await _db.pendingCount() == 0;
     } on DioException catch (error) {
       if (!context.mounted) return false;
-      _message(_serverMessage(error));
+      _message(_salesSyncErrorMessage(error));
       return false;
     } catch (error) {
       if (!context.mounted) return false;
@@ -643,6 +649,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           onThemeChanged: (themeSeedKey) {
             ref.read(themeSeedKeyProvider.notifier).state = themeSeedKey;
           },
+          onAdjustLoyaltyPoints: _syncPointsAdjustment,
           initialSection: initialSection,
         ),
       ),
@@ -1210,6 +1217,124 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       ..showSnackBar(SnackBar(content: Text(value)));
   }
 
+  bool _requireOnlineAction() {
+    if (canRunOnlineAction(online: _online, localMode: _localMode)) {
+      return true;
+    }
+    _message(requiresInternetConnectionMessage);
+    return false;
+  }
+
+  String? _batchSyncFailure(
+    Map<String, dynamic> response, {
+    required int requested,
+    required String action,
+  }) {
+    final data = response['data'];
+    if (data is! Map) {
+      return 'The server did not confirm the $action.';
+    }
+    final summary = data['summary'];
+    final results = data['results'];
+    final resultRows = results is List
+        ? results.whereType<Map>().toList()
+        : const <Map>[];
+    final rejected = resultRows.where((result) {
+      final status = '${result['status'] ?? result['result'] ?? ''}'
+          .toUpperCase();
+      return result['success'] == false ||
+          result['accepted'] == false ||
+          result['error'] != null ||
+          status.contains('REJECT') ||
+          status.contains('FAILED') ||
+          status.contains('ERROR');
+    }).toList();
+    if (rejected.isNotEmpty) {
+      final detail = rejected.first['message'] ?? rejected.first['error'];
+      return detail?.toString().trim().isNotEmpty == true
+          ? '$action rejected: $detail'
+          : 'The server rejected the $action.';
+    }
+    if (summary is Map) {
+      final accepted =
+          summary['accepted'] ??
+          summary['accepted_count'] ??
+          summary['synced'] ??
+          summary['synced_count'];
+      final rejectedCount =
+          summary['rejected'] ??
+          summary['rejected_count'] ??
+          summary['failed'] ??
+          summary['failed_count'];
+      if (_number(rejectedCount) > 0) {
+        return 'The server rejected the $action.';
+      }
+      if (_number(accepted) >= requested) return null;
+    }
+    if (resultRows.length >= requested) return null;
+    return 'The server did not confirm the $action.';
+  }
+
+  String _salesSyncErrorMessage(DioException error) =>
+      error.response?.statusCode == 429
+      ? 'Daily API quota exceeded. Sales remain safely queued and will retry later.'
+      : _serverMessage(error);
+
+  Future<void> _syncPendingLoyaltyPoints() async {
+    if (!canRunOnlineAction(online: _online, localMode: _localMode)) return;
+    try {
+      final pending = await _db.pendingLoyaltyPointTransactions();
+      if (pending.isEmpty) return;
+      final response = await _api.syncLoyaltyPoints(pending);
+      final data = response['data'];
+      final results = data is Map ? data['results'] : null;
+      final rows = results is List ? results.whereType<Map>().toList() : [];
+      final acceptedKeys = <String>{};
+      for (var index = 0; index < rows.length; index++) {
+        final row = rows[index];
+        final status = '${row['status'] ?? row['result'] ?? ''}'.toUpperCase();
+        final rejected =
+            row['success'] == false ||
+            row['accepted'] == false ||
+            row['error'] != null ||
+            status.contains('REJECT') ||
+            status.contains('FAILED') ||
+            status.contains('ERROR');
+        if (rejected) continue;
+        final eventKey =
+            row['event_key'] ??
+            row['client_event_key'] ??
+            (index < pending.length ? pending[index]['event_key'] : null);
+        if (eventKey != null) acceptedKeys.add('$eventKey');
+      }
+      final failure = _batchSyncFailure(
+        response,
+        requested: pending.length,
+        action: 'loyalty point sync',
+      );
+      if (rows.isEmpty && failure == null) {
+        acceptedKeys.addAll(
+          pending.map((transaction) => '${transaction['event_key']}'),
+        );
+      }
+      await _db.markLoyaltyPointTransactionsSynced(acceptedKeys);
+      if (failure != null && mounted) _message(failure);
+    } on DioException catch (error) {
+      if (!mounted) return;
+      _message(
+        isNetworkFailure(error)
+            ? requiresInternetConnectionMessage
+            : _serverMessage(error),
+      );
+    } on StateError catch (error) {
+      if (!mounted) return;
+      _message(error.message);
+    } on DatabaseException catch (error) {
+      if (!mounted) return;
+      _message('Pending loyalty points could not be loaded: $error');
+    }
+  }
+
   Future<Map<String, dynamic>?> _verifyPin(
     String pin, {
     bool adminOnly = false,
@@ -1549,6 +1674,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   Future<void> _recordPettyCash(PosPettyCashMovementType movementType) async {
+    if (!_requireOnlineAction()) return;
     final shift = _shift;
     final shiftId = '${shift?['uuid'] ?? ''}';
     if (shift == null || shiftId.isEmpty) {
@@ -1573,20 +1699,53 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
     if (input == null || !context.mounted) return;
     try {
-      final recorded = await _db.recordPettyCashMovement(
-        pettyCashId: const Uuid().v4(),
-        shiftId: shiftId,
-        amountCentavos: (input.amount * 100).round(),
-        movementType: movementType,
-        reason: input.reason,
-        authorizedBy: input.member,
+      final pettyCashId = const Uuid().v4();
+      final amountCentavos = (input.amount * 100).round();
+      final recorded = await runOnlineOnlyAction<bool>(
+        available: canRunOnlineAction(online: _online, localMode: _localMode),
+        onMessage: _message,
+        action: () async {
+          final isCashIn = movementType == PosPettyCashMovementType.cashIn;
+          final response = await _api.syncPettyCashMovements([
+            {
+              'id': pettyCashId,
+              'shift_id': shiftId,
+              'movement_type': isCashIn ? 'PETTY_CASH_IN' : 'PETTY_CASH_OUT',
+              'amount_centavos': isCashIn ? amountCentavos : -amountCentavos,
+              'authorized_by_user_id': input.member['id'],
+              'authorized_by_role': input.member['role'],
+              'reason': input.reason,
+            },
+          ]);
+          final failure = _batchSyncFailure(
+            response,
+            requested: 1,
+            action: 'petty cash movement',
+          );
+          if (failure != null) throw StateError(failure);
+          return _db.recordPettyCashMovement(
+            pettyCashId: pettyCashId,
+            shiftId: shiftId,
+            amountCentavos: amountCentavos,
+            movementType: movementType,
+            reason: input.reason,
+            authorizedBy: input.member,
+          );
+        },
       );
       if (!context.mounted) return;
+      if (recorded == null) return;
       _message(
         recorded ? '${isCashIn ? 'Cash In' : 'Cash Out'} recorded.' : 'This petty cash movement was already recorded; no duplicate was added.',
       );
       await _refresh();
     } on PosPettyCashException catch (error) {
+      if (!context.mounted) return;
+      _message(error.message);
+    } on DioException catch (error) {
+      if (!context.mounted) return;
+      _message(_serverMessage(error));
+    } on StateError catch (error) {
       if (!context.mounted) return;
       _message(error.message);
     }
@@ -2841,25 +3000,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     if (!_hasLoyalty) return;
     final query = _loyaltySearch.text.trim();
     if (query.isEmpty) return;
-    if (!_online) {
-      final rows = await _db.db.query(
-        'loyalty_customers',
-        where: 'phone LIKE ? OR name LIKE ?',
-        whereArgs: ['$query%', '%$query%'],
-        limit: 50,
-      );
-      if (!context.mounted) return;
-      setState(() {
-        _customerMatches = rows
-            .map(
-              (row) => Map<String, dynamic>.from(
-                jsonDecode(row['json']! as String) as Map,
-              ),
-            )
-            .toList();
-      });
-      return;
-    }
+    if (!_requireOnlineAction()) return;
     try {
       final result = await _api.get(
         'loyalty/customers',
@@ -2876,7 +3017,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             : [],
       );
     } on DioException catch (error) {
-      _message(_serverMessage(error));
+      _message(
+        isNetworkFailure(error)
+            ? requiresInternetConnectionMessage
+            : _serverMessage(error),
+      );
     }
   }
 
@@ -2893,7 +3038,174 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     }
   }
 
+  Future<bool> _syncPointsAdjustment(Map<String, dynamic> adjustment) async {
+    final customerId = '${adjustment['customer_id'] ?? ''}';
+    final adjustmentId = '${adjustment['adjustment_id'] ?? ''}';
+    final pointsDelta = adjustment['points_delta'];
+    final reason = '${adjustment['reason'] ?? ''}'.trim();
+    final authorizerValue = adjustment['authorized_by'];
+    if (customerId.isEmpty ||
+        adjustmentId.isEmpty ||
+        pointsDelta is! int ||
+        pointsDelta == 0 ||
+        reason.isEmpty ||
+        authorizerValue is! Map) {
+      _message('Points adjustment details are incomplete.');
+      return false;
+    }
+    final authorizer = Map<String, dynamic>.from(authorizerValue);
+    try {
+      final synced = await runOnlineOnlyAction<bool>(
+        available: canRunOnlineAction(online: _online, localMode: _localMode),
+        onMessage: _message,
+        action: () async {
+          final customers = await _db.pointsCustomers();
+          final matches = customers.where(
+            (customer) => '${customer['id']}' == customerId,
+          );
+          if (matches.isEmpty) {
+            throw StateError('Points member was not found.');
+          }
+          final customer = matches.first;
+          final balance = (customer['points_balance'] as num?)?.toInt() ?? 0;
+          final balanceAfter = balance + pointsDelta;
+          if (balanceAfter < 0) {
+            throw StateError(
+              'Points adjustment cannot make the balance negative.',
+            );
+          }
+          final response = await _api.syncLoyaltyPoints([
+            {
+              'event_key': 'loyalty:adjust:$adjustmentId',
+              'customer_id': customerId,
+              'transaction_type': 'MANUAL_ADJUST',
+              'points_delta': pointsDelta,
+              'balance_after': balanceAfter,
+              'customer_name': customer['name'],
+              'customer_phone': customer['phone'],
+              'authorized_by_user_id': authorizer['id'],
+              'authorized_by_role': authorizer['role'],
+              'reason': reason,
+            },
+          ]);
+          final failure = _batchSyncFailure(
+            response,
+            requested: 1,
+            action: 'points adjustment',
+          );
+          if (failure != null) throw StateError(failure);
+          await _db.adjustCustomerLoyaltyPoints(
+            customerId: customerId,
+            adjustmentId: adjustmentId,
+            pointsDelta: pointsDelta,
+            authorizedBy: authorizer,
+            reason: reason,
+          );
+          await _db.markLoyaltyPointTransactionsSynced([
+            'loyalty:adjust:$adjustmentId',
+          ]);
+          return true;
+        },
+      );
+      return synced ?? false;
+    } on DioException catch (error) {
+      if (!context.mounted) return false;
+      _message(_serverMessage(error));
+      return false;
+    } on StateError catch (error) {
+      if (!context.mounted) return false;
+      _message(error.message);
+      return false;
+    } on DatabaseException catch (error) {
+      if (!context.mounted) return false;
+      _message('Points adjustment could not be saved locally: $error');
+      return false;
+    }
+  }
+
+  Future<void> _adjustSelectedPoints() async {
+    final customer = _pointsCustomer;
+    if (customer == null) return;
+    if (!_requireOnlineAction()) return;
+    final pin = await _requestPin('Owner / Manager PIN to adjust points');
+    if (!mounted || pin == null) return;
+    final authorizer = await _verifyPin(pin, adminOnly: true);
+    if (!mounted || authorizer == null) {
+      if (mounted) _message('Owner / Manager PIN not recognized.');
+      return;
+    }
+
+    final form = GlobalKey<FormState>();
+    final points = TextEditingController();
+    final reason = TextEditingController();
+    final adjustment = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('Adjust points · ${customer['name']}'),
+        content: Form(
+          key: form,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextFormField(
+                controller: points,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(
+                  labelText: 'Points change (+ or -)',
+                ),
+                validator: (value) {
+                  final parsed = int.tryParse(value?.trim() ?? '');
+                  return parsed == null || parsed == 0
+                      ? 'Enter a non-zero whole number'
+                      : null;
+                },
+              ),
+              TextFormField(
+                controller: reason,
+                decoration: const InputDecoration(labelText: 'Reason'),
+                validator: (value) => value == null || value.trim().isEmpty
+                    ? 'A reason is required'
+                    : null,
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () {
+              if (!form.currentState!.validate()) return;
+              Navigator.pop(dialogContext, {
+                'points_delta': int.parse(points.text.trim()),
+                'reason': reason.text.trim(),
+              });
+            },
+            child: const Text('Submit adjustment'),
+          ),
+        ],
+      ),
+    );
+    points.dispose();
+    reason.dispose();
+    if (!context.mounted || adjustment == null) return;
+    final synced = await _syncPointsAdjustment({
+      'customer_id': customer['id'],
+      'adjustment_id': const Uuid().v4(),
+      'points_delta': adjustment['points_delta'],
+      'reason': adjustment['reason'],
+      'authorized_by': authorizer,
+    });
+    if (synced && context.mounted) {
+      _message('Points adjustment synced.');
+      await _refresh();
+    }
+  }
+
   Future<void> _addPointsCustomer() async {
+    if (!_requireOnlineAction()) return;
     final name = TextEditingController();
     final phone = TextEditingController(text: _pointsSearch.text.trim());
     final memberCode = TextEditingController();
@@ -2966,6 +3278,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         _pointsCustomerMatches = [];
         _pointsSearch.clear();
       });
+      _message(
+        'Points member saved locally; the server record is created with the first points transaction.',
+      );
     } catch (error) {
       if (!context.mounted) return;
       _message('Points member could not be saved: $error');
@@ -2977,6 +3292,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   Future<void> _quickAddCustomer() async {
+    if (!_requireOnlineAction()) return;
     final form = GlobalKey<FormState>();
     final name = TextEditingController();
     final phone = TextEditingController(text: _loyaltySearch.text);
@@ -3044,10 +3360,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     name.dispose();
     phone.dispose();
     if (accepted != true) return;
-    if (!_online) {
-      _message('Quick-add requires a connection so the member can be saved.');
-      return;
-    }
+    if (!_requireOnlineAction()) return;
     try {
       final response = await _api.post(
         'loyalty/customers',
@@ -3066,7 +3379,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         setState(() => _customer = savedCustomer);
       }
     } on DioException catch (error) {
-      _message(_serverMessage(error));
+      _message(
+        isNetworkFailure(error)
+            ? requiresInternetConnectionMessage
+            : _serverMessage(error),
+      );
     }
   }
 
@@ -3499,7 +3816,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       ),
       'sold_at': now,
       'status': 'completed',
-      'offline_queued': _localMode || !_online,
+      'offline_queued': true,
       'customer_id': _customer?['id'],
       'loyalty_points_customer_id': _pointsCustomer?['id'],
       'loyalty_redeem_points': redeemPoints,
@@ -3543,56 +3860,39 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       'reprint_count': 0,
     };
     try {
+      await _db.enqueueSale(
+        clientSaleId: saleId,
+        shiftId: '${_shift!['uuid']}',
+        sale: sale,
+        receipt: localReceipt,
+        inventoryQuantities: inventory,
+        allowNegativeStock: _allowNegativeStock,
+      );
+      if (!context.mounted) return;
       if (_online && !_localMode) {
         try {
-          final response = await _api.syncSales([sale]);
+          final response = await syncQueuedSales(
+            database: _db,
+            api: _api,
+            sales: [sale],
+          );
           if (!context.mounted) return;
           final errors = response['errors'];
           if (errors is List && errors.isNotEmpty) {
             final item = errors.first;
             _message(
               item is Map
-                  ? '${item['message']}'
+                  ? 'Sale remains safely queued: ${item['message']}'
                   : 'The sale was rejected by the server.',
             );
-            return;
+          } else if (await _db.pendingCount() > 0) {
+            _message('Sale remains safely queued for later sync.');
           }
-          await _db.enqueueSale(
-            clientSaleId: saleId,
-            shiftId: '${_shift!['uuid']}',
-            sale: sale,
-            receipt: localReceipt,
-            inventoryQuantities: inventory,
-            allowNegativeStock: _allowNegativeStock,
-          );
-          await _db.markSynced(response);
+          await _syncPendingLoyaltyPoints();
         } on DioException catch (error) {
-          if (error.type != DioExceptionType.connectionError &&
-              error.type != DioExceptionType.connectionTimeout &&
-              error.type != DioExceptionType.receiveTimeout) {
-            _message(_serverMessage(error));
-            return;
-          }
-          sale['offline_queued'] = true;
-          await _db.enqueueSale(
-            clientSaleId: saleId,
-            shiftId: '${_shift!['uuid']}',
-            sale: sale,
-            receipt: localReceipt,
-            inventoryQuantities: inventory,
-            allowNegativeStock: _allowNegativeStock,
-          );
-          _message('Connection lost. Sale saved offline and queued to sync.');
+          _message(_salesSyncErrorMessage(error));
         }
       } else {
-        await _db.enqueueSale(
-          clientSaleId: saleId,
-          shiftId: '${_shift!['uuid']}',
-          sale: sale,
-          receipt: localReceipt,
-          inventoryQuantities: inventory,
-          allowNegativeStock: _allowNegativeStock,
-        );
         _message('Offline-Queued');
       }
       if (!context.mounted) return;
@@ -3624,9 +3924,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             storeSettings: _storeSettings,
             printerSettings: _storeSettings,
             printController: ref.read(posPrintControllerProvider),
+            onlineActionsAvailable: () =>
+                canRunOnlineAction(online: _online, localMode: _localMode),
             onVoidSale: _voidSale,
             onRefundSale: _refundSale,
-            onConfirmRefundSettlement: _confirmRefundSettlement,
           ),
         ),
       );
@@ -3710,6 +4011,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         _message('Sale voided locally; cloud sync is pending.');
       }
       await _refresh();
+      await _syncPendingLoyaltyPoints();
       if (!context.mounted) return null;
       return updated;
     } on StateError catch (error) {
@@ -3728,6 +4030,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     Map<String, dynamic> request,
     String pin,
   ) async {
+    if (!_requireOnlineAction()) return null;
     final saleValue = receipt['sale'];
     final sale = saleValue is Map
         ? Map<String, dynamic>.from(saleValue)
@@ -3756,27 +4059,96 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       return null;
     }
     try {
-      final result = await _db.createSaleRefund(
-        refundId: refundId,
-        originalSaleId: saleId,
-        refundShiftId: shiftId,
-        reason: '${request['reason'] ?? ''}',
-        authorizedBy: manager,
-        items: items
-            .whereType<Map>()
-            .map((line) => Map<String, dynamic>.from(line))
-            .toList(),
-        settlements: settlements
-            .whereType<Map>()
-            .map((settlement) => Map<String, dynamic>.from(settlement))
-            .toList(),
+      final localItems = items
+          .whereType<Map>()
+          .map((line) => Map<String, dynamic>.from(line))
+          .toList();
+      final localSettlements = settlements
+          .whereType<Map>()
+          .map((settlement) => Map<String, dynamic>.from(settlement))
+          .toList();
+      final originalLines = sale['sale_items'] is List
+          ? (sale['sale_items'] as List).whereType<Map>().toList()
+          : const <Map>[];
+      final wireItems = localItems.map((line) {
+        final saleItemId = '${line['saleItemId'] ?? ''}';
+        final original = originalLines.cast<Map?>().firstWhere(
+          (candidate) =>
+              '${candidate?['uuid'] ?? candidate?['id'] ?? ''}' == saleItemId,
+          orElse: () => null,
+        );
+        final productId = original?['product_id'];
+        final wireItem = <String, dynamic>{
+          'sale_item_id': saleItemId,
+          'quantity': line['quantity'],
+          'refund_amount_centavos': line['refundAmountCentavos'],
+          'disposition': line['stockDisposition'],
+        };
+        if (productId != null) wireItem['product_id'] = productId;
+        final variantId = original?['product_variant_id'];
+        if (variantId != null) wireItem['variant_id'] = variantId;
+        if (original?['is_open_price'] == true) {
+          wireItem['is_open_price'] = true;
+        }
+        return wireItem;
+      }).toList();
+      final wireSettlements = localSettlements
+          .map(
+            (settlement) => {
+              'id': settlement['id'],
+              'refund_method': settlement['method'],
+              'amount_centavos': settlement['amountCentavos'],
+              'settlement_state': settlement['state'],
+            },
+          )
+          .toList();
+      final totalRefundCentavos = localItems.fold<int>(
+        0,
+        (sum, line) =>
+            sum + ((line['refundAmountCentavos'] as num?)?.toInt() ?? 0),
+      );
+      final result = await runOnlineOnlyAction<Map<String, dynamic>>(
+        available: canRunOnlineAction(online: _online, localMode: _localMode),
+        onMessage: _message,
+        action: () async {
+          final response = await _api.syncRefunds([
+            {
+              'id': refundId,
+              'original_sale_id': saleId,
+              'refund_shift_id': shiftId,
+              'total_refund_centavos': totalRefundCentavos,
+              'reason': request['reason'],
+              'authorized_by_user_id': manager['id'],
+              'authorized_by_role': manager['role'],
+              'items': wireItems,
+              'settlements': wireSettlements,
+            },
+          ]);
+          final failure = _batchSyncFailure(
+            response,
+            requested: 1,
+            action: 'refund',
+          );
+          if (failure != null) throw StateError(failure);
+          return _db.createSaleRefund(
+            refundId: refundId,
+            originalSaleId: saleId,
+            refundShiftId: shiftId,
+            reason: '${request['reason'] ?? ''}',
+            authorizedBy: manager,
+            items: localItems,
+            settlements: localSettlements,
+          );
+        },
       );
       if (!context.mounted) return null;
+      if (result == null) return null;
       await _refresh();
       if (!context.mounted) return null;
       _message(
         'Refund recorded: PHP ${(_number(result['total_refund_centavos']) / 100).toStringAsFixed(2)}.',
       );
+      await _syncPendingLoyaltyPoints();
       return result;
     } on StateError catch (error) {
       if (!context.mounted) return null;
@@ -3786,31 +4158,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       if (!context.mounted) return null;
       _message('Refund could not be saved locally: $error');
       return null;
-    }
-  }
-
-  Future<bool> _confirmRefundSettlement(String settlementId, String pin) async {
-    final manager = await _verifyPin(pin, adminOnly: true);
-    if (!context.mounted) return false;
-    if (manager == null) {
-      _message('Owner / Manager PIN not recognized.');
-      return false;
-    }
-    try {
-      await _db.confirmRefundSettlement(settlementId: settlementId);
-      if (!context.mounted) return false;
-      await _refresh();
-      if (!context.mounted) return false;
-      _message('Refund payout confirmed.');
-      return true;
-    } on StateError catch (error) {
-      if (!context.mounted) return false;
-      _message(error.message);
-      return false;
-    } on DatabaseException catch (error) {
-      if (!context.mounted) return false;
-      _message('Refund payout could not be confirmed: $error');
-      return false;
+    } on DioException catch (error) {
+      if (!context.mounted) return null;
+      _message(_serverMessage(error));
+      return null;
     }
   }
 
@@ -4794,13 +5145,22 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               '${_pointsCustomer!['name']} · ${_pointsCustomer!['points_balance']} points',
             ),
             subtitle: const Text('Points are earned from eligible sales.'),
-            trailing: IconButton(
-              tooltip: 'Remove points member',
-              onPressed: () => setState(() {
-                _pointsCustomer = null;
-                _redeemPoints.clear();
-              }),
-              icon: const Icon(Icons.close),
+            trailing: Wrap(
+              spacing: 4,
+              children: [
+                TextButton(
+                  onPressed: _adjustSelectedPoints,
+                  child: const Text('Adjust'),
+                ),
+                IconButton(
+                  tooltip: 'Remove points member',
+                  onPressed: () => setState(() {
+                    _pointsCustomer = null;
+                    _redeemPoints.clear();
+                  }),
+                  icon: const Icon(Icons.close),
+                ),
+              ],
             ),
           ),
         if (_pointsCustomerMatches.isNotEmpty)
@@ -5878,9 +6238,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   storeSettings: _storeSettings,
                   printerSettings: _storeSettings,
                   printController: ref.read(posPrintControllerProvider),
+                  onlineActionsAvailable: () => canRunOnlineAction(
+                    online: _online,
+                    localMode: _localMode,
+                  ),
                   onVoidSale: _voidSale,
                   onRefundSale: _refundSale,
-                  onConfirmRefundSettlement: _confirmRefundSettlement,
                 ),
               ),
             ),
