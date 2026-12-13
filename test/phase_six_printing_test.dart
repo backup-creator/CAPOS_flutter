@@ -198,6 +198,62 @@ void main() {
   );
 
   test(
+    'ESC/POS receipts render configured VAT rates and Non-VAT correctly',
+    () {
+      final builder = EscPosReceiptBuilder(paperWidthMm: 58);
+      final receipt = <String, dynamic>{
+        'sale': <String, dynamic>{
+          'status': 'completed',
+          'gross_centavos': 10000,
+          'net_centavos': 10000,
+          'vat_amount_centavos': 1200,
+        },
+        'tax_regime': 'VAT_REGISTERED',
+        'taxableSalesCentavos': 10000,
+        'vatExemptSalesCentavos': 0,
+      };
+
+      for (final testCase in [
+        (rate: 12.0, label: '12% VAT'),
+        (rate: 8.5, label: '8.5% VAT'),
+        (rate: 10.0, label: '10% VAT'),
+      ]) {
+        final lines = builder.saleReceiptLines(
+          receipt: receipt,
+          receiptSettings: const {},
+          storeSettings: {
+            'tax_regime': 'VAT_REGISTERED',
+            'vat_registered': true,
+            'vat_rate': testCase.rate,
+          },
+        );
+        final text = lines.join('\n');
+        expect(text, contains(testCase.label));
+        expect(text, contains('VATable Sales'));
+      }
+
+      for (final storeSettings in [
+        {
+          'tax_regime': 'VAT_REGISTERED',
+          'vat_registered': true,
+          'vat_rate': 0.0,
+        },
+        {'tax_regime': 'NON_VAT', 'vat_registered': false, 'vat_rate': 12.0},
+      ]) {
+        final lines = builder.saleReceiptLines(
+          receipt: receipt,
+          receiptSettings: const {},
+          storeSettings: storeSettings,
+        );
+        final text = lines.join('\n');
+        expect(text, contains('NON-VAT'));
+        expect(text, isNot(contains('VATable Sales')));
+        expect(text, isNot(contains(RegExp(r'\d+(?:\.\d+)?% VAT'))));
+      }
+    },
+  );
+
+  test(
     'printer settings persist and print failure leaves queued sale intact',
     () async {
       final directory = await Directory.systemTemp.createTemp('ca_pos_print_');

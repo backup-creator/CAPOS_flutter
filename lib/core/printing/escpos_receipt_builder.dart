@@ -46,6 +46,7 @@ class EscPosReceiptBuilder {
     final lines = saleReceiptLines(
       receipt: receipt,
       receiptSettings: printerReceiptSettings,
+      storeSettings: storeSettings,
       cashierName: cashierName,
     );
     final bytes = _render(lines, centeredHeaders: 2);
@@ -67,6 +68,7 @@ class EscPosReceiptBuilder {
   List<String> saleReceiptLines({
     required Map<String, dynamic> receipt,
     required Map<String, dynamic> receiptSettings,
+    Map<String, dynamic>? storeSettings,
     String? cashierName,
   }) {
     final sale = _sale(receipt);
@@ -82,8 +84,33 @@ class EscPosReceiptBuilder {
     final hasRefunds =
         refunds is List && refunds.isNotEmpty ||
         _number(receipt['refunded_amount'] ?? sale['refunded_amount']) > 0;
-    final taxRegime =
-        '${sale['tax_regime'] ?? receipt['tax_regime'] ?? 'NON_VAT'}';
+    final taxSnapshot = receipt['tax_snapshot'] is Map
+        ? Map<String, dynamic>.from(receipt['tax_snapshot'] as Map)
+        : const <String, dynamic>{};
+    final receiptStoreSettings = receipt['store_settings'] is Map
+        ? Map<String, dynamic>.from(receipt['store_settings'] as Map)
+        : const <String, dynamic>{};
+    final configuredStoreSettings = storeSettings ?? receiptStoreSettings;
+    final taxRegime = _effectiveTaxRegime(
+      sale: sale,
+      receipt: receipt,
+      storeSettings: configuredStoreSettings,
+    );
+    final vatRate = _configuredVatRate(
+      sale: sale,
+      receipt: receipt,
+      taxSnapshot: taxSnapshot,
+      storeSettings: configuredStoreSettings,
+    );
+    final vatEnabled = _vatEnabled(
+      taxRegime: taxRegime,
+      vatRate: vatRate,
+      storeSettings: configuredStoreSettings,
+      sale: sale,
+      receipt: receipt,
+      taxSnapshot: taxSnapshot,
+    );
+    final receiptTaxRegime = vatEnabled ? taxRegime : 'NON_VAT';
     final lines = <String>[
       if (status == 'voided') ..._centered('*** VOIDED RECEIPT ***'),
       if (status != 'voided' && hasRefunds)
@@ -92,7 +119,7 @@ class EscPosReceiptBuilder {
       ..._wrappedCentered(receiptSettings['receipt_address']),
       if ('${receiptSettings['tin'] ?? ''}'.trim().isNotEmpty)
         ..._centered('TIN: ${receiptSettings['tin']}'),
-      ..._centered(switch (taxRegime) {
+      ..._centered(switch (receiptTaxRegime) {
         'VAT_REGISTERED' => 'VAT REGISTERED',
         'PERCENTAGE_TAX' => 'PERCENTAGE TAX',
         _ => 'NON-VAT',
@@ -118,13 +145,13 @@ class EscPosReceiptBuilder {
           _moneyFromCentavos(_promoDiscountCentavos(sale)),
           negative: true,
         ),
-      if (taxRegime == 'VAT_REGISTERED') ...[
+      if (receiptTaxRegime == 'VAT_REGISTERED') ...[
         _pair(
           'VATable Sales',
           _receiptMoney(receipt, 'taxable_sales_total', 'taxableSalesCentavos'),
         ),
         _pair(
-          '12% VAT',
+          '${_formatTaxRate(vatRate)}% VAT',
           _moneyCentsOrPesos(sale, 'vat_amount_centavos', 'vat_amount'),
         ),
         _pair(
@@ -573,6 +600,86 @@ class EscPosReceiptBuilder {
 
   double _number(dynamic value) =>
       value is num ? value.toDouble() : double.tryParse('$value') ?? 0;
+
+  String _effectiveTaxRegime({
+    required Map<String, dynamic> sale,
+    required Map<String, dynamic> receipt,
+    required Map<String, dynamic> storeSettings,
+  }) {
+    final saleSnapshot = sale['tax_snapshot'] is Map
+        ? Map<String, dynamic>.from(sale['tax_snapshot'] as Map)
+        : const <String, dynamic>{};
+    final receiptSnapshot = receipt['tax_snapshot'] is Map
+        ? Map<String, dynamic>.from(receipt['tax_snapshot'] as Map)
+        : const <String, dynamic>{};
+    for (final source in [
+      storeSettings,
+      sale,
+      receipt,
+      saleSnapshot,
+      receiptSnapshot,
+    ]) {
+      final value = source['tax_regime'];
+      if (value != null) return '$value';
+    }
+    if (storeSettings['vat_registered'] == true ||
+        sale['vat_registered'] == true ||
+        receipt['vat_registered'] == true) {
+      return 'VAT_REGISTERED';
+    }
+    return 'NON_VAT';
+  }
+
+  double _configuredVatRate({
+    required Map<String, dynamic> sale,
+    required Map<String, dynamic> receipt,
+    required Map<String, dynamic> taxSnapshot,
+    required Map<String, dynamic> storeSettings,
+  }) {
+    final saleSnapshot = sale['tax_snapshot'] is Map
+        ? Map<String, dynamic>.from(sale['tax_snapshot'] as Map)
+        : const <String, dynamic>{};
+    for (final source in [
+      storeSettings,
+      sale,
+      receipt,
+      taxSnapshot,
+      saleSnapshot,
+    ]) {
+      for (final key in ['vat_rate', 'tax_rate']) {
+        if (source[key] != null) return _number(source[key]);
+      }
+    }
+    return 12.0;
+  }
+
+  bool _vatEnabled({
+    required String taxRegime,
+    required double vatRate,
+    required Map<String, dynamic> storeSettings,
+    required Map<String, dynamic> sale,
+    required Map<String, dynamic> receipt,
+    required Map<String, dynamic> taxSnapshot,
+  }) {
+    if (taxRegime != 'VAT_REGISTERED' || vatRate <= 0) return false;
+    for (final source in [storeSettings, sale, receipt, taxSnapshot]) {
+      if (source.containsKey('vat_registered') &&
+          source['vat_registered'] == false) {
+        return false;
+      }
+      if ('${source['tax_regime'] ?? ''}' == 'NON_VAT') return false;
+      if (source['non_vat'] == true) return false;
+    }
+    return true;
+  }
+
+  String _formatTaxRate(double value) {
+    if (value == value.roundToDouble()) return value.toInt().toString();
+    return value
+        .toStringAsFixed(10)
+        .replaceFirst(RegExp(r'0+$'), '')
+        .replaceFirst(RegExp(r'\.$'), '');
+  }
 
   String _ascii(dynamic value) {
     final source = '$value'
