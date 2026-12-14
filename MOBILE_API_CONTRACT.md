@@ -12,6 +12,23 @@ document. `POST /api/v1/mobile/auth/login`, `GET /api/v1/mobile/auth/me`, and
 top-level `token`. Login and bootstrap both return the user's current
 `stores` array (`store_uuid`, `name`).
 
+Both login and bootstrap also return server-derived backoffice capabilities:
+
+```json
+{
+  "permissions": {
+    "can_manage_catalog": true,
+    "can_adjust_stock": true,
+    "can_manage_staff": false
+  }
+}
+```
+
+Clients must use these flags for Cloud Mode controls; the server remains
+authoritative and enforces the same permissions on every write request.
+`tenant_admin` owners can manage all three areas, `manager` accounts can manage
+catalog and stock, and `tenant_user` staff cannot manage backoffice data.
+
 - `entitlements.plan`: `id`, `name`, `slug`, and SaaS `code` (`starter_free`,
   `cloud_standard`, or `cloud_premium`).
 - `entitlements.features` and `entitlements.limits`: the feature flags and
@@ -52,6 +69,9 @@ Store UUIDs are server branch IDs, not the local Standalone license ID.
 
 The current mobile route set is: `POST /auth/login`, `POST /auth/logout`,
 `GET /auth/me`, `GET /bootstrap`, `PATCH /store-settings`,
+`POST|PATCH|DELETE /categories`, `POST|PATCH|DELETE /products`,
+`POST /inventory/adjust`, `GET|POST /staff`, `PATCH /staff/{user}`,
+`PATCH /staff/{user}/pin`,
 `POST /admin-bridge-token`, `POST /pin/verify`,
 `GET /business-day/current`, `POST /business-day/start`,
 `POST /business-day/reopen`, `GET /business-day/z-reading-preview`,
@@ -60,6 +80,34 @@ The current mobile route set is: `POST /auth/login`, `POST /auth/logout`,
 `GET|POST /loyalty/customers`, `POST /sales/sync`,
 `GET /sales/{sale}/receipt`, `POST /refunds/sync`,
 `POST /drawer/petty-cash/sync`, and `POST /loyalty/points/sync`.
+
+## Mobile backoffice writes
+
+Category and product creation, update, and archive routes are available at
+`/categories` and `/products`. Owners and managers may use them. Category
+requests accept `name`, optional `slug`, `sort_order`, `is_active`, and
+`color` (`#RRGGBB`). Product requests accept `name`, `selling_price`, and the
+supported catalog fields `sku`, `barcode`, `cost_price`, `category_id`,
+`track_inventory`, `reorder_level`, `tax_category`, and `is_active`. Product
+creation may include `stock_qty` and must identify the authorized
+`store_uuid`; inventory adjustments always require `store_uuid`,
+`product_id`, `type`, positive `quantity` (except `set`), and a `reason`.
+Adjustment types are `stock_in`, `stock_out`, `set`, `damage`, `spoilage`, and
+`adjustment`; the last also requires `direction` (`in` or `out`). Optional
+`batch_number` and `expiry_date` require the workspace's expiry-tracking
+entitlement.
+
+`GET /staff` is Owner-only and returns tenant staff plus the current tenant's
+store choices. `POST /staff` and `PATCH /staff/{user}` accept staff identity,
+role, assigned `store_uuids`, active status, and optional POS/Manager PIN
+changes. New staff require an email and password. `PATCH /staff/{user}/pin`
+changes or clears PINs separately. Raw PIN values are accepted only in write
+requests; verifier hashes are never returned. Staff management is restricted
+to `tenant_admin`.
+
+Cloud clients must send writes to the server first and refresh bootstrap after
+success. They must not persist a Cloud Mode mutation locally before the server
+confirms it. Standalone Mode remains local and does not use these routes.
 
 ## 1. Base URL, headers, and authentication
 

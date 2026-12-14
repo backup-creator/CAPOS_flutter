@@ -79,7 +79,12 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       await api.selectStore(selectedStoreUuid);
       final bootstrap = await api.bootstrap(storeUuid: selectedStoreUuid);
       final PosDatabase database = await ref.read(posDatabaseProvider.future);
-      await database.hydrate(bootstrap, storeUuid: selectedStoreUuid);
+      await database.hydrate({
+        ...bootstrap,
+        'permissions': bootstrap['permissions'] is Map
+            ? bootstrap['permissions']
+            : response['permissions'] ?? const {},
+      }, storeUuid: selectedStoreUuid);
       if (!context.mounted) return;
       FocusManager.instance.primaryFocus?.unfocus();
       setState(() => _busy = false);

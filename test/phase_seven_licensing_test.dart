@@ -102,7 +102,10 @@ void main() {
       );
       expect(mismatchResult.status, LicenseStatus.storeUuidMismatch);
 
-      final altered = '${lifetime.substring(0, lifetime.length - 1)}A';
+      final tamperIndex = lifetime.length - 4;
+      final replacementChar = lifetime[tamperIndex] == 'A' ? 'B' : 'A';
+      final altered =
+          '${lifetime.substring(0, tamperIndex)}$replacementChar${lifetime.substring(tamperIndex + 1)}';
       final alteredResult = await verifier.verify(
         token: altered,
         localStoreUuid: storeUuid,

@@ -1970,7 +1970,7 @@ class PosDatabase {
       ]) {
         await transaction.delete(table);
       }
-      for (final key in ['latest_z_reading', 'subscription']) {
+      for (final key in ['latest_z_reading', 'subscription', 'permissions']) {
         if (!data.containsKey(key)) continue;
         await transaction.insert('app_data', {
           'key': key,

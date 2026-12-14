@@ -52,6 +52,90 @@ Map<String, dynamic> serializeMobileRefundPayload({
   };
 }
 
+Map<String, dynamic> serializeMobileCategoryPayload(
+  Map<String, dynamic> category,
+) => _onlyMobileFields(category, const [
+  'name',
+  'slug',
+  'sort_order',
+  'is_active',
+  'color',
+]);
+
+Map<String, dynamic> serializeMobileProductPayload(
+  Map<String, dynamic> product, {
+  required bool creating,
+}) {
+  final payload = _onlyMobileFields(product, [
+    'name',
+    'category_id',
+    'sku',
+    'barcode',
+    'cost_price',
+    'selling_price',
+    'reorder_level',
+    'track_inventory',
+    'is_active',
+    'tax_category',
+    if (creating) 'stock_qty',
+  ]);
+  if (payload['cost_price'] == null) payload.remove('cost_price');
+  return payload;
+}
+
+Map<String, dynamic> serializeMobileInventoryAdjustmentPayload(
+  Map<String, dynamic> adjustment,
+) => _onlyMobileFields(adjustment, const [
+  'product_id',
+  'type',
+  'quantity',
+  'direction',
+  'reason',
+  'batch_number',
+  'expiry_date',
+]);
+
+Map<String, dynamic> serializeMobileStaffPayload(Map<String, dynamic> staff) {
+  final payload = _onlyMobileFields(staff, const [
+    'name',
+    'email',
+    'role',
+    'password',
+    'is_active',
+    'store_uuids',
+    'commission_rate',
+    'manager_pin',
+    'pos_pin',
+    'clear_manager_pin',
+    'clear_pos_pin',
+  ]);
+  if (payload.containsKey('role')) {
+    payload['role'] = switch (payload['role']) {
+      'owner' => 'tenant_admin',
+      'cashier' => 'tenant_user',
+      final role => role,
+    };
+  }
+  return payload;
+}
+
+Map<String, dynamic> serializeMobileStaffPinsPayload(
+  Map<String, dynamic> pins,
+) => _onlyMobileFields(pins, const [
+  'manager_pin',
+  'pos_pin',
+  'clear_manager_pin',
+  'clear_pos_pin',
+]);
+
+Map<String, dynamic> _onlyMobileFields(
+  Map<String, dynamic> input,
+  List<String> fields,
+) => {
+  for (final field in fields)
+    if (input.containsKey(field)) field: input[field],
+};
+
 abstract interface class PosRemoteDataSource {
   Uri get serverOrigin;
 
@@ -64,6 +148,29 @@ abstract interface class PosRemoteDataSource {
   Future<Map<String, dynamic>> bootstrap({String? storeUuid});
   Future<Map<String, dynamic>> patchStoreSettings(
     Map<String, dynamic> settings,
+  );
+  Future<Map<String, dynamic>> createCategory(Map<String, dynamic> category);
+  Future<Map<String, dynamic>> updateCategory(
+    int categoryId,
+    Map<String, dynamic> category,
+  );
+  Future<Map<String, dynamic>> deleteCategory(int categoryId);
+  Future<Map<String, dynamic>> createProduct(Map<String, dynamic> product);
+  Future<Map<String, dynamic>> updateProduct(
+    int productId,
+    Map<String, dynamic> product,
+  );
+  Future<Map<String, dynamic>> deleteProduct(int productId);
+  Future<Map<String, dynamic>> adjustInventory(Map<String, dynamic> adjustment);
+  Future<Map<String, dynamic>> staff();
+  Future<Map<String, dynamic>> createStaff(Map<String, dynamic> staff);
+  Future<Map<String, dynamic>> updateStaff(
+    int userId,
+    Map<String, dynamic> staff,
+  );
+  Future<Map<String, dynamic>> updateStaffPins(
+    int userId,
+    Map<String, dynamic> pins,
   );
   Future<String?> selectedStoreUuid();
   Future<List<AuthorizedRemoteStore>> authorizedStores();
@@ -131,7 +238,13 @@ class MobileApi implements PosRemoteDataSource {
           final embedsStorePerItem =
               options.path.endsWith('/refunds/sync') ||
               options.path.endsWith('/drawer/petty-cash/sync');
-          if (!isLoginRoute && !isStampCustomerRoute && !embedsStorePerItem) {
+          final isTenantWideBackofficeRoute = RegExp(
+            r'/api/v1/mobile/(categories|staff)(/|$)',
+          ).hasMatch(options.uri.path);
+          if (!isLoginRoute &&
+              !isStampCustomerRoute &&
+              !embedsStorePerItem &&
+              !isTenantWideBackofficeRoute) {
             final storeUuid =
                 options.queryParameters['store_uuid']?.toString() ??
                 await _selectedStoreUuidReader();
@@ -288,6 +401,110 @@ class MobileApi implements PosRemoteDataSource {
       data: {...settings, 'store_uuid': storeUuid},
     )).data!;
   }
+
+  @override
+  Future<Map<String, dynamic>> createCategory(
+    Map<String, dynamic> category,
+  ) async => (await dio.post<Map<String, dynamic>>(
+    'api/v1/mobile/categories',
+    data: serializeMobileCategoryPayload(category),
+  )).data!;
+
+  @override
+  Future<Map<String, dynamic>> updateCategory(
+    int categoryId,
+    Map<String, dynamic> category,
+  ) async => (await dio.patch<Map<String, dynamic>>(
+    'api/v1/mobile/categories/$categoryId',
+    data: serializeMobileCategoryPayload(category),
+  )).data!;
+
+  @override
+  Future<Map<String, dynamic>> deleteCategory(int categoryId) async =>
+      (await dio.delete<Map<String, dynamic>>(
+        'api/v1/mobile/categories/$categoryId',
+      )).data!;
+
+  @override
+  Future<Map<String, dynamic>> createProduct(
+    Map<String, dynamic> product,
+  ) async {
+    final storeUuid = await _requireSelectedStoreUuid();
+
+    return (await dio.post<Map<String, dynamic>>(
+      'api/v1/mobile/products',
+      data: {
+        ...serializeMobileProductPayload(product, creating: true),
+        'store_uuid': storeUuid,
+      },
+    )).data!;
+  }
+
+  @override
+  Future<Map<String, dynamic>> updateProduct(
+    int productId,
+    Map<String, dynamic> product,
+  ) async {
+    final storeUuid = await _requireSelectedStoreUuid();
+
+    return (await dio.patch<Map<String, dynamic>>(
+      'api/v1/mobile/products/$productId',
+      data: {
+        ...serializeMobileProductPayload(product, creating: false),
+        'store_uuid': storeUuid,
+      },
+    )).data!;
+  }
+
+  @override
+  Future<Map<String, dynamic>> deleteProduct(int productId) async =>
+      (await dio.delete<Map<String, dynamic>>(
+        'api/v1/mobile/products/$productId',
+      )).data!;
+
+  @override
+  Future<Map<String, dynamic>> adjustInventory(
+    Map<String, dynamic> adjustment,
+  ) async {
+    final storeUuid = await _requireSelectedStoreUuid();
+
+    return (await dio.post<Map<String, dynamic>>(
+      'api/v1/mobile/inventory/adjust',
+      data: {
+        ...serializeMobileInventoryAdjustmentPayload(adjustment),
+        'store_uuid': storeUuid,
+      },
+    )).data!;
+  }
+
+  @override
+  Future<Map<String, dynamic>> staff() async =>
+      (await dio.get<Map<String, dynamic>>('api/v1/mobile/staff')).data!;
+
+  @override
+  Future<Map<String, dynamic>> createStaff(Map<String, dynamic> staff) async =>
+      (await dio.post<Map<String, dynamic>>(
+        'api/v1/mobile/staff',
+        data: serializeMobileStaffPayload(staff),
+      )).data!;
+
+  @override
+  Future<Map<String, dynamic>> updateStaff(
+    int userId,
+    Map<String, dynamic> staff,
+  ) async => (await dio.patch<Map<String, dynamic>>(
+    'api/v1/mobile/staff/$userId',
+    data: serializeMobileStaffPayload(staff),
+  )).data!;
+
+  @override
+  Future<Map<String, dynamic>> updateStaffPins(
+    int userId,
+    Map<String, dynamic> pins,
+  ) async => (await dio.patch<Map<String, dynamic>>(
+    'api/v1/mobile/staff/$userId/pin',
+    data: serializeMobileStaffPinsPayload(pins),
+  )).data!;
 
   @override
   Future<String?> selectedStoreUuid() => _selectedStoreUuidReader();
@@ -501,7 +718,7 @@ class MobileApi implements PosRemoteDataSource {
   Future<String> _requireSelectedStoreUuid() async {
     final storeUuid = await selectedStoreUuid();
     if (storeUuid == null || storeUuid.isEmpty) {
-      throw StateError('Select an authorized store before syncing data.');
+      throw StateError('Select an authorized store before making changes.');
     }
     return storeUuid;
   }

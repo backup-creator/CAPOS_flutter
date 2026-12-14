@@ -73,6 +73,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   List<Map<String, dynamic>> _receipts = [];
   List<Map<String, dynamic>> _parkedOrders = [];
   Map<String, dynamic> _tenant = {};
+  Map<String, dynamic> _backofficePermissions = {};
   Map<String, dynamic>? _localStoreProfile;
   Map<String, dynamic> _entitlements = {};
   Map<String, dynamic> _settings = {};
@@ -286,6 +287,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         _db.lowStockProducts(),
         _db.appData('last_bootstrap_at'),
         _db.appData('subscription'),
+        _db.appData('permissions'),
       ]);
       if (!mounted) return;
       final storeSettings = values[11] as Map<String, dynamic>?;
@@ -316,6 +318,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         _lastCloudRefresh = lastBootstrap?['value']?.toString();
         _subscription =
             (values[17] as Map<String, dynamic>?) ?? <String, dynamic>{};
+        _backofficePermissions =
+            (values[18] as Map<String, dynamic>?) ?? <String, dynamic>{};
         _localMode = localProfile != null;
         _remoteStoreUuid = remoteStoreUuid;
         _authorizedRemoteStores = authorizedRemoteStores;
@@ -743,6 +747,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           standalone: _localMode,
           online: _online,
           userRole: '${manager['role'] ?? ''}',
+          permissions: _backofficePermissions,
+          api: _api,
+          onRefreshCloudBootstrap: _refreshRemoteBootstrap,
           storeName: _activeStoreName,
           onOpenAdminPortal: !_canOpenWebAdminPortal
               ? null

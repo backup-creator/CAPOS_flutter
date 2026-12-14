@@ -24,6 +24,8 @@ import '../core/licensing/offline_license_verifier.dart';
 import '../core/licensing/cloud_entitlements.dart';
 import '../core/licensing/store_entitlements.dart';
 import '../core/media/pos_image_codec.dart';
+import '../core/models/mobile_permissions.dart';
+import '../core/network/mobile_api.dart';
 import '../features/operations/presentation/pin_pad_dialog.dart';
 import '../features/printing/presentation/thermal_print_button.dart';
 import '../theme/app_theme.dart';
@@ -50,6 +52,9 @@ class LocalBackofficeScreen extends StatefulWidget {
     required this.storeName,
     required this.onSaveWorkspaceSettings,
     required this.onThemeChanged,
+    this.permissions = const {},
+    this.api,
+    this.onRefreshCloudBootstrap,
     this.onOpenAdminPortal,
     this.onAdjustLoyaltyPoints,
     this.initialSection = LocalBackofficeSection.products,
@@ -63,6 +68,9 @@ class LocalBackofficeScreen extends StatefulWidget {
   final bool online;
   final String userRole;
   final String storeName;
+  final Map<String, dynamic> permissions;
+  final PosRemoteDataSource? api;
+  final Future<void> Function()? onRefreshCloudBootstrap;
   final Future<void> Function(Map<String, dynamic> settings)
   onSaveWorkspaceSettings;
   final ValueChanged<String> onThemeChanged;
@@ -108,6 +116,7 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
   List<Map<String, dynamic>> _products = [];
   List<Map<String, dynamic>> _categories = [];
   List<Map<String, dynamic>> _staff = [];
+  List<Map<String, dynamic>> _cloudStores = [];
   List<Map<String, dynamic>> _movements = [];
   List<Map<String, dynamic>> _drawerMovements = [];
   Map<String, dynamic> _storeSettings = const {};
@@ -128,6 +137,12 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
 
   PosDatabase get _db => widget.database;
   PosCsvService get _csv => PosCsvService(_db);
+  MobileBackofficePermissions get _capabilities =>
+      MobileBackofficePermissions.fromMap(widget.permissions);
+  bool get _canManageCatalog =>
+      widget.standalone || _capabilities.canManageCatalog;
+  bool get _canAdjustStock => widget.standalone || _capabilities.canAdjustStock;
+  bool get _canManageStaff => widget.standalone || _capabilities.canManageStaff;
 
   @override
   void initState() {
@@ -142,11 +157,12 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
       _connectivitySubscription = Connectivity().onConnectivityChanged.listen(
         (results) {
           if (!mounted) return;
-          setState(
-            () => _online = results.any(
-              (result) => result != ConnectivityResult.none,
-            ),
+          final wasOnline = _online;
+          final isOnline = results.any(
+            (result) => result != ConnectivityResult.none,
           );
+          setState(() => _online = isOnline);
+          if (!wasOnline && isOnline && _canManageStaff) _load();
         },
         onError: (Object error) {
           if (!mounted) return;
@@ -163,11 +179,12 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
     try {
       final results = await Connectivity().checkConnectivity();
       if (!mounted) return;
-      setState(
-        () => _online = results.any(
-          (result) => result != ConnectivityResult.none,
-        ),
+      final wasOnline = _online;
+      final isOnline = results.any(
+        (result) => result != ConnectivityResult.none,
       );
+      setState(() => _online = isOnline);
+      if (!wasOnline && isOnline && _canManageStaff) _load();
     } catch (error) {
       if (!mounted) return;
       setState(() => _online = false);
@@ -197,11 +214,38 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
       final entitlements = await _db.currentEntitlements();
       final cloudEntitlements = await _db.cloudEntitlements();
       final standalone = await _db.isStandaloneMode();
+      var staff = values[2] as List<Map<String, dynamic>>;
+      var stores = <Map<String, dynamic>>[];
+      if (!widget.standalone &&
+          _online &&
+          _canManageStaff &&
+          widget.api != null) {
+        final cloudStaff = await widget.api!.staff();
+        final remoteMembers = cloudStaff['staff'];
+        final remoteStores = cloudStaff['stores'];
+        final cachedById = {
+          for (final member in staff) '${member['id']}': member,
+        };
+        if (remoteMembers is List) {
+          staff = remoteMembers.whereType<Map>().map((value) {
+            final member = Map<String, dynamic>.from(value);
+            final cached = cachedById['${member['id']}'];
+            return {...?cached, ...member};
+          }).toList();
+        }
+        if (remoteStores is List) {
+          stores = remoteStores
+              .whereType<Map>()
+              .map((value) => Map<String, dynamic>.from(value))
+              .toList();
+        }
+      }
       if (!mounted) return;
       setState(() {
         _products = values[0] as List<Map<String, dynamic>>;
         _categories = values[1] as List<Map<String, dynamic>>;
-        _staff = values[2] as List<Map<String, dynamic>>;
+        _staff = staff;
+        _cloudStores = stores;
         _storeSettings = values[3] as Map<String, dynamic>? ?? const {};
         _receiptSettings = values[4] as Map<String, dynamic>? ?? const {};
         _localProfile = values[5] as Map<String, dynamic>?;
@@ -228,12 +272,152 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
       ..showSnackBar(SnackBar(content: Text(message)));
   }
 
+  Widget _backofficeNotice(bool allowed) {
+    if (widget.standalone) return const SizedBox.shrink();
+    final title = !allowed
+        ? 'Managed by Owner/Admin'
+        : !_online
+        ? 'Internet connection required'
+        : 'Cloud backoffice changes enabled';
+    final detail = !allowed
+        ? 'This section is read-only for your account. Ask the Owner/Admin to make changes.'
+        : !_online
+        ? 'Internet connection required for Cloud backoffice changes.'
+        : 'Changes are saved on the server and the local POS data refreshes after confirmation.';
+    return Card(
+      margin: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+      child: ListTile(
+        leading: Icon(
+          !allowed
+              ? Icons.admin_panel_settings_outlined
+              : !_online
+              ? Icons.cloud_off_outlined
+              : Icons.cloud_sync_outlined,
+        ),
+        title: Text(title),
+        subtitle: Text(detail),
+      ),
+    );
+  }
+
+  Future<bool> _cloudWriteIsOnline() async {
+    if (!_online) {
+      _notify('Internet connection required for Cloud backoffice changes.');
+      return false;
+    }
+    try {
+      final connectivity = await Connectivity().checkConnectivity();
+      if (connectivity.every((result) => result == ConnectivityResult.none)) {
+        if (mounted) setState(() => _online = false);
+        _notify('Internet connection required for Cloud backoffice changes.');
+        return false;
+      }
+      return true;
+    } on PlatformException catch (error) {
+      if (mounted) setState(() => _online = false);
+      _notify('Connectivity check failed; Cloud changes were not sent: $error');
+      return false;
+    }
+  }
+
+  Future<void> _runCloudMutation({
+    required bool allowed,
+    required Future<void> Function(PosRemoteDataSource api) mutation,
+    required String successMessage,
+    required String failureMessage,
+  }) async {
+    if (!allowed) {
+      _notify('Managed by Owner/Admin.');
+      return;
+    }
+    if (!await _cloudWriteIsOnline()) return;
+    final api = widget.api;
+    final refresh = widget.onRefreshCloudBootstrap;
+    if (api == null || refresh == null) {
+      _notify('Cloud backoffice API is unavailable; no changes were sent.');
+      return;
+    }
+
+    setState(() => _working = true);
+    var serverAccepted = false;
+    try {
+      await mutation(api);
+      serverAccepted = true;
+      try {
+        await refresh();
+      } catch (error) {
+        _notify('Cloud change saved, but local data refresh failed: $error');
+        return;
+      }
+      await _load();
+      if (mounted) _notify(successMessage);
+    } on DioException catch (error) {
+      final description = _cloudErrorDescription(error);
+      _notify(
+        serverAccepted
+            ? 'Cloud change saved, but local data refresh failed: $description'
+            : '$failureMessage: $description',
+      );
+    } catch (error) {
+      _notify(
+        serverAccepted
+            ? 'Cloud change saved, but local data refresh failed: $error'
+            : '$failureMessage: $error',
+      );
+    } finally {
+      if (mounted) setState(() => _working = false);
+    }
+  }
+
+  String _cloudErrorDescription(DioException error) {
+    final response = error.response?.data;
+    if (response is Map) {
+      final errors = response['errors'];
+      if (errors is Map) {
+        for (final value in errors.values) {
+          if (value is List && value.isNotEmpty) return '${value.first}';
+        }
+      }
+      final message = response['message'];
+      if (message is String && message.isNotEmpty) return message;
+    }
+    return error.message ?? error.toString();
+  }
+
+  int? _integer(dynamic value) {
+    if (value is int) return value;
+    if (value is num) return value.toInt();
+    return int.tryParse('$value');
+  }
+
   Future<void> _editCategory([Map<String, dynamic>? category]) async {
+    if (!_canManageCatalog) {
+      _notify('Managed by Owner/Admin.');
+      return;
+    }
     final result = await showDialog<Map<String, dynamic>>(
       context: context,
       builder: (_) => _CategoryEditorDialog(category: category),
     );
     if (!mounted || result == null) return;
+    if (!widget.standalone) {
+      final categoryId = _integer(category?['id']);
+      await _runCloudMutation(
+        allowed: _canManageCatalog,
+        mutation: (api) async {
+          if (categoryId == null) {
+            await api.createCategory(result);
+          } else {
+            await api.updateCategory(categoryId, result);
+          }
+        },
+        successMessage: categoryId == null
+            ? 'Category created.'
+            : 'Category updated.',
+        failureMessage: 'Category could not be saved',
+      );
+      return;
+    }
     try {
       await _db.saveCategory({...?category, ...result});
       if (!mounted) return;
@@ -252,6 +436,22 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
       'Products must be reassigned or deactivated before this category can be deleted.',
     );
     if (!mounted || !confirmed) return;
+    if (!widget.standalone) {
+      final categoryId = _integer(category['id']);
+      if (categoryId == null) {
+        _notify('Category could not be deleted: invalid category ID.');
+        return;
+      }
+      await _runCloudMutation(
+        allowed: _canManageCatalog,
+        mutation: (api) async {
+          await api.deleteCategory(categoryId);
+        },
+        successMessage: 'Category archived.',
+        failureMessage: 'Category could not be deleted',
+      );
+      return;
+    }
     try {
       await _db.deleteCategory(category['id'] as int);
       if (!mounted) return;
@@ -265,17 +465,47 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
   }
 
   Future<void> _editProduct([Map<String, dynamic>? product]) async {
+    if (!_canManageCatalog) {
+      _notify('Managed by Owner/Admin.');
+      return;
+    }
     final result = await showDialog<Map<String, dynamic>>(
       context: context,
       builder: (_) => _ProductEditorDialog(
         product: product,
         categories: _categories,
         scanBarcode: _scanBarcode,
-        canScanBarcode: !kIsWeb && (Platform.isAndroid || Platform.isIOS),
-        canCaptureImage: !kIsWeb && (Platform.isAndroid || Platform.isIOS),
+        canEditImages: widget.standalone,
+        canEditVariants: widget.standalone,
+        canScanBarcode:
+            widget.standalone &&
+            !kIsWeb &&
+            (Platform.isAndroid || Platform.isIOS),
+        canCaptureImage:
+            widget.standalone &&
+            !kIsWeb &&
+            (Platform.isAndroid || Platform.isIOS),
       ),
     );
     if (!mounted || result == null) return;
+    if (!widget.standalone) {
+      final productId = _integer(product?['id']);
+      await _runCloudMutation(
+        allowed: _canManageCatalog,
+        mutation: (api) async {
+          if (productId == null) {
+            await api.createProduct(result);
+          } else {
+            await api.updateProduct(productId, result);
+          }
+        },
+        successMessage: productId == null
+            ? 'Product created.'
+            : 'Product updated.',
+        failureMessage: 'Product could not be saved',
+      );
+      return;
+    }
     try {
       final imageChanged = result.remove('_product_image_changed') == true;
       final imageBytes = result.remove('_product_image_bytes') as Uint8List?;
@@ -305,6 +535,31 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
       if (!mounted) return;
       _notify('Product could not be saved: $error');
     }
+  }
+
+  Future<void> _deleteProduct(Map<String, dynamic> product) async {
+    final confirmed = await _confirm(
+      'Archive product?',
+      'This product will no longer be active in the catalog.',
+    );
+    if (!mounted || !confirmed) return;
+    final productId = _integer(product['id']);
+    if (productId == null) {
+      _notify('Product could not be archived: invalid product ID.');
+      return;
+    }
+    if (widget.standalone) {
+      _notify('Product archiving is available in Cloud Mode only.');
+      return;
+    }
+    await _runCloudMutation(
+      allowed: _canManageCatalog,
+      mutation: (api) async {
+        await api.deleteProduct(productId);
+      },
+      successMessage: 'Product archived.',
+      failureMessage: 'Product could not be archived',
+    );
   }
 
   Future<void> _selectProductImage(Map<String, dynamic> product) async {
@@ -381,6 +636,34 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
   }
 
   Future<void> _editStaff([Map<String, dynamic>? member]) async {
+    if (!_canManageStaff) {
+      _notify('Managed by Owner/Admin.');
+      return;
+    }
+    if (!widget.standalone) {
+      final result = await showDialog<Map<String, dynamic>>(
+        context: context,
+        builder: (_) =>
+            _CloudStaffEditorDialog(member: member, stores: _cloudStores),
+      );
+      if (!mounted || result == null) return;
+      final userId = _integer(member?['id']);
+      await _runCloudMutation(
+        allowed: _canManageStaff,
+        mutation: (api) async {
+          if (userId == null) {
+            await api.createStaff(result);
+          } else {
+            await api.updateStaff(userId, result);
+          }
+        },
+        successMessage: userId == null
+            ? 'Staff member added.'
+            : 'Staff member updated.',
+        failureMessage: 'Staff change rejected',
+      );
+      return;
+    }
     final result = await showDialog<Map<String, dynamic>>(
       context: context,
       builder: (_) => _StaffEditorDialog(member: member),
@@ -401,6 +684,10 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
   }
 
   Future<void> _addStockMovement() async {
+    if (!_canAdjustStock) {
+      _notify('Managed by Owner/Admin.');
+      return;
+    }
     final trackedProducts = _products
         .where((product) => product['track_inventory'] == true)
         .toList();
@@ -414,9 +701,48 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
         products: trackedProducts,
         initialProductId: _movementProductId,
         initialMovementType: _movementType,
+        cloudMode: !widget.standalone,
       ),
     );
     if (!mounted || result == null) return;
+    if (!widget.standalone) {
+      final movementType = switch (result['movement_type']) {
+        'adjustment_add' => 'adjustment',
+        'adjustment_sub' => 'adjustment',
+        'damage_loss' => 'damage',
+        final value => '$value',
+      };
+      final direction = switch (result['movement_type']) {
+        'adjustment_add' => 'in',
+        'adjustment_sub' => 'out',
+        _ => null,
+      };
+      await _runCloudMutation(
+        allowed: _canAdjustStock,
+        mutation: (api) async {
+          await api.adjustInventory({
+            'product_id': result['product_id'],
+            'type': movementType,
+            'quantity': result['quantity'],
+            'direction': direction,
+            'reason': result['reason'],
+            if ('${result['batch_number'] ?? ''}'.trim().isNotEmpty)
+              'batch_number': result['batch_number'],
+            if ('${result['expiry_date'] ?? ''}'.trim().isNotEmpty)
+              'expiry_date': result['expiry_date'],
+          });
+          if (mounted) {
+            setState(() {
+              _movementProductId = result['product_id'] as int;
+              _movementType = result['movement_type'] as String;
+            });
+          }
+        },
+        successMessage: 'Stock movement recorded.',
+        failureMessage: 'Stock movement failed',
+      );
+      return;
+    }
     try {
       await _db.adjustStock(
         productId: result['product_id'] as int,
@@ -799,18 +1125,6 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
     ),
   );
 
-  Widget _cloudPhaseTwoNotice(String title, String detail) {
-    if (widget.standalone) return const SizedBox.shrink();
-    return Card(
-      margin: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-      child: ListTile(
-        leading: const Icon(Icons.cloud_sync_outlined),
-        title: Text(title),
-        subtitle: Text(detail),
-      ),
-    );
-  }
-
   Widget _productsSection() {
     final query = _search.trim().toLowerCase();
     final products = _products.where((product) {
@@ -831,15 +1145,14 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
     }).toList();
     return Column(
       children: [
-        _cloudPhaseTwoNotice(
-          'Cloud catalog is read-only here',
-          'Products and categories are shown from the latest bootstrap. Native cloud create, edit, import, and image-write endpoints are planned for Phase 2. Use Open Admin Portal for advanced catalog changes.',
-        ),
+        _backofficeNotice(_canManageCatalog),
         _sectionHeading(
           description: widget.standalone
               ? 'Manage products, prices, tax categories, and variants.'
               : 'Browse products, prices, tax categories, and variants.',
-          onAdd: widget.standalone ? () => _editProduct() : null,
+          onAdd: _canManageCatalog && (widget.standalone || _online)
+              ? () => _editProduct()
+              : null,
           addLabel: 'Add product',
         ),
         Padding(
@@ -1052,10 +1365,33 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
                                   size: 18,
                                 ),
                               ),
+                            if (!widget.standalone && _canManageCatalog)
+                              PopupMenuButton<String>(
+                                tooltip: 'Product actions',
+                                onSelected: (action) {
+                                  if (action == 'edit') {
+                                    _editProduct(product);
+                                  } else if (action == 'delete') {
+                                    _deleteProduct(product);
+                                  }
+                                },
+                                itemBuilder: (_) => [
+                                  PopupMenuItem(
+                                    enabled: _online,
+                                    value: 'edit',
+                                    child: Text('Edit'),
+                                  ),
+                                  PopupMenuItem(
+                                    enabled: _online,
+                                    value: 'delete',
+                                    child: Text('Archive'),
+                                  ),
+                                ],
+                              ),
                           ],
                         ),
                       ),
-                      onTap: widget.standalone
+                      onTap: _canManageCatalog && (widget.standalone || _online)
                           ? () => _editProduct(product)
                           : null,
                     );
@@ -1264,15 +1600,14 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
       );
     return Column(
       children: [
-        _cloudPhaseTwoNotice(
-          'Cloud categories are read-only here',
-          'Category create, edit, and delete operations need Phase 2 Cloud write endpoints. Use Open Admin Portal for advanced catalog changes.',
-        ),
+        _backofficeNotice(_canManageCatalog),
         _sectionHeading(
           description: widget.standalone
               ? 'Organize products and control category ordering.'
               : 'Browse categories and product counts.',
-          onAdd: widget.standalone ? () => _editCategory() : null,
+          onAdd: _canManageCatalog && (widget.standalone || _online)
+              ? () => _editCategory()
+              : null,
           addLabel: 'Add category',
         ),
         Expanded(
@@ -1289,12 +1624,21 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
                         )
                         .length;
                     return ListTile(
-                      leading: const Icon(Icons.category_outlined),
+                      leading: CircleAvatar(
+                        backgroundColor: _colorFromHex(
+                          '${category['color'] ?? '#64748b'}',
+                        ),
+                        child: const Icon(
+                          Icons.category_outlined,
+                          color: Colors.white,
+                        ),
+                      ),
                       title: Text('${category['name']}'),
                       subtitle: Text(
                         '$count active products · ${category['slug']}',
                       ),
-                      trailing: widget.standalone
+                      trailing:
+                          _canManageCatalog && (widget.standalone || _online)
                           ? PopupMenuButton<String>(
                               onSelected: (action) {
                                 if (action == 'edit') _editCategory(category);
@@ -1302,12 +1646,14 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
                                   _deleteCategory(category);
                                 }
                               },
-                              itemBuilder: (_) => const [
+                              itemBuilder: (_) => [
                                 PopupMenuItem(
+                                  enabled: _online,
                                   value: 'edit',
                                   child: Text('Edit'),
                                 ),
                                 PopupMenuItem(
+                                  enabled: _online,
                                   value: 'delete',
                                   child: Text('Delete'),
                                 ),
@@ -1315,6 +1661,8 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
                             )
                           : null,
                       onTap: widget.standalone
+                          ? () => _editCategory(category)
+                          : _canManageCatalog && _online
                           ? () => _editCategory(category)
                           : null,
                     );
@@ -1335,15 +1683,14 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
     }).toList();
     return Column(
       children: [
-        _cloudPhaseTwoNotice(
-          'Cloud stock adjustments are read-only here',
-          'Stock movement creation and adjustment need Phase 2 Cloud write endpoints. Existing movements remain viewable; use Open Admin Portal for advanced stock tasks.',
-        ),
+        _backofficeNotice(_canAdjustStock),
         _sectionHeading(
           description: widget.standalone
               ? 'Record audited stock-in, adjustments, and losses.'
               : 'Review stock-in, adjustments, and loss history.',
-          onAdd: widget.standalone ? _addStockMovement : null,
+          onAdd: _canAdjustStock && (widget.standalone || _online)
+              ? _addStockMovement
+              : null,
           addLabel: 'Record movement',
         ),
         Padding(
@@ -1476,15 +1823,14 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
 
   Widget _staffSection() => Column(
     children: [
-      _cloudPhaseTwoNotice(
-        'Cloud staff is read-only here',
-        'Staff and PIN changes need Phase 2 Cloud write endpoints. The cached staff list is available to view; use Open Admin Portal for advanced access management.',
-      ),
+      _backofficeNotice(_canManageStaff),
       _sectionHeading(
         description: widget.standalone
             ? 'Manage staff access and salted offline PIN verifiers.'
             : 'Browse cached staff access and PIN status.',
-        onAdd: widget.standalone ? () => _editStaff() : null,
+        onAdd: _canManageStaff && (widget.standalone || _online)
+            ? () => _editStaff()
+            : null,
         addLabel: 'Add staff',
       ),
       Expanded(
@@ -1497,12 +1843,14 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
                 ),
                 title: Text('${member['name']}'),
                 subtitle: Text(
-                  '${member['role']} · ${member['is_active'] == false ? 'Inactive' : 'Active'} · ${_hasPin(member) ? 'PIN set' : 'No offline PIN'}',
+                  '${member['email'] == null ? '' : '${member['email']} · '}${member['role']} · ${member['is_active'] == false ? 'Inactive' : 'Active'} · POS ${member['has_pos_pin'] == true || _hasPin(member) ? 'PIN set' : 'No PIN'} · Manager ${member['has_manager_pin'] == true ? 'PIN set' : 'No PIN'}',
                 ),
-                trailing: widget.standalone
+                trailing: _canManageStaff && (widget.standalone || _online)
                     ? const Icon(Icons.edit_outlined)
                     : null,
-                onTap: widget.standalone ? () => _editStaff(member) : null,
+                onTap: _canManageStaff && (widget.standalone || _online)
+                    ? () => _editStaff(member)
+                    : null,
               ),
           ],
         ),
@@ -1703,6 +2051,8 @@ class _CategoryEditorDialog extends StatefulWidget {
 class _CategoryEditorDialogState extends State<_CategoryEditorDialog> {
   late final TextEditingController _name;
   late final TextEditingController _sortOrder;
+  late final TextEditingController _color;
+  String? _error;
 
   @override
   void initState() {
@@ -1711,20 +2061,37 @@ class _CategoryEditorDialogState extends State<_CategoryEditorDialog> {
     _sortOrder = TextEditingController(
       text: '${widget.category?['sort_order'] ?? 0}',
     );
+    _color = TextEditingController(
+      text: '${widget.category?['color'] ?? '#64748b'}',
+    );
   }
 
   @override
   void dispose() {
     _name.dispose();
     _sortOrder.dispose();
+    _color.dispose();
     super.dispose();
   }
 
   void _save() {
     final name = _name.text.trim();
     final sort = int.tryParse(_sortOrder.text);
-    if (name.isEmpty || sort == null) return;
-    Navigator.pop(context, {'name': name, 'sort_order': sort});
+    final color = _color.text.trim();
+    if (name.isEmpty ||
+        sort == null ||
+        !RegExp(r'^#[0-9A-Fa-f]{6}$').hasMatch(color)) {
+      setState(() {
+        _error =
+            'Enter a name, whole-number sort order, and valid #RRGGBB color.';
+      });
+      return;
+    }
+    Navigator.pop(context, {
+      'name': name,
+      'sort_order': sort,
+      'color': color.toLowerCase(),
+    });
   }
 
   @override
@@ -1745,6 +2112,48 @@ class _CategoryEditorDialogState extends State<_CategoryEditorDialog> {
           keyboardType: TextInputType.number,
           decoration: const InputDecoration(labelText: 'Sort order'),
         ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                controller: _color,
+                maxLength: 7,
+                onChanged: (_) => setState(() {}),
+                decoration: const InputDecoration(
+                  labelText: 'Category color',
+                  hintText: '#64748b',
+                  counterText: '',
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            IconButton(
+              tooltip: 'Choose category color',
+              onPressed: () async {
+                final selected = await showDialog<String>(
+                  context: context,
+                  builder: (_) =>
+                      _CategoryColorPickerDialog(initialColor: _color.text),
+                );
+                if (!mounted || selected == null) return;
+                setState(() => _color.text = selected);
+              },
+              style: IconButton.styleFrom(
+                backgroundColor: _colorFromHex(_color.text),
+              ),
+              icon: const Icon(Icons.palette_outlined),
+            ),
+          ],
+        ),
+        if (_error != null)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Text(
+              _error!,
+              style: const TextStyle(color: AppColors.danger),
+            ),
+          ),
       ],
     ),
     actions: [
@@ -1757,12 +2166,130 @@ class _CategoryEditorDialogState extends State<_CategoryEditorDialog> {
   );
 }
 
+class _CategoryColorPickerDialog extends StatefulWidget {
+  const _CategoryColorPickerDialog({required this.initialColor});
+
+  final String initialColor;
+
+  @override
+  State<_CategoryColorPickerDialog> createState() =>
+      _CategoryColorPickerDialogState();
+}
+
+class _CategoryColorPickerDialogState
+    extends State<_CategoryColorPickerDialog> {
+  static const _colors = [
+    '#64748b',
+    '#ef4444',
+    '#f97316',
+    '#f59e0b',
+    '#eab308',
+    '#84cc16',
+    '#22c55e',
+    '#10b981',
+    '#14b8a6',
+    '#06b6d4',
+    '#0ea5e9',
+    '#3b82f6',
+    '#6366f1',
+    '#8b5cf6',
+    '#a855f7',
+    '#ec4899',
+    '#f43f5e',
+    '#78716c',
+  ];
+
+  late final TextEditingController _customColor;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _customColor = TextEditingController(text: widget.initialColor);
+  }
+
+  @override
+  void dispose() {
+    _customColor.dispose();
+    super.dispose();
+  }
+
+  void _saveCustomColor() {
+    final value = _customColor.text.trim();
+    if (!RegExp(r'^#[0-9A-Fa-f]{6}$').hasMatch(value)) {
+      setState(() => _error = 'Enter a valid #RRGGBB color.');
+      return;
+    }
+    Navigator.pop(context, value.toLowerCase());
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('Choose category color'),
+    content: SizedBox(
+      width: 360,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          GridView.count(
+            crossAxisCount: 6,
+            shrinkWrap: true,
+            mainAxisSpacing: 8,
+            crossAxisSpacing: 8,
+            children: [
+              for (final color in _colors)
+                IconButton(
+                  tooltip: color,
+                  onPressed: () => Navigator.pop(context, color),
+                  style: IconButton.styleFrom(
+                    backgroundColor: _colorFromHex(color),
+                  ),
+                  icon: widget.initialColor.toLowerCase() == color
+                      ? const Icon(Icons.check, color: Colors.white)
+                      : const SizedBox.shrink(),
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _customColor,
+            maxLength: 7,
+            onChanged: (_) => setState(() => _error = null),
+            decoration: InputDecoration(
+              labelText: 'Custom hex color',
+              hintText: '#64748b',
+              counterText: '',
+              errorText: _error,
+            ),
+          ),
+        ],
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Cancel'),
+      ),
+      FilledButton(onPressed: _saveCustomColor, child: const Text('Use color')),
+    ],
+  );
+}
+
+Color _colorFromHex(String value) {
+  if (!RegExp(r'^#[0-9A-Fa-f]{6}$').hasMatch(value)) {
+    return const Color(0xFF64748B);
+  }
+  return Color(0xFF000000 | int.parse(value.substring(1), radix: 16));
+}
+
 class _ProductEditorDialog extends StatefulWidget {
   const _ProductEditorDialog({
     required this.categories,
     required this.scanBarcode,
     required this.canScanBarcode,
     required this.canCaptureImage,
+    required this.canEditImages,
+    required this.canEditVariants,
     this.product,
   });
 
@@ -1770,6 +2297,8 @@ class _ProductEditorDialog extends StatefulWidget {
   final Future<String?> Function() scanBarcode;
   final bool canScanBarcode;
   final bool canCaptureImage;
+  final bool canEditImages;
+  final bool canEditVariants;
   final Map<String, dynamic>? product;
 
   @override
@@ -1968,88 +2497,90 @@ class _ProductEditorDialogState extends State<_ProductEditorDialog> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(AppRadius.control),
-                    child: Container(
-                      width: 88,
-                      height: 88,
-                      color: AppColors.surfaceSubtle,
-                      alignment: Alignment.center,
-                      child: _imageBusy
-                          ? const CircularProgressIndicator()
-                          : _imageBytes == null
-                          ? const Icon(
-                              Icons.inventory_2_outlined,
-                              size: 32,
-                              color: AppColors.inkMuted,
-                            )
-                          : Image.memory(
-                              _imageBytes!,
-                              fit: BoxFit.cover,
-                              width: 88,
-                              height: 88,
-                              errorBuilder: (_, _, _) => const Icon(
-                                Icons.broken_image_outlined,
+              if (widget.canEditImages) ...[
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(AppRadius.control),
+                      child: Container(
+                        width: 88,
+                        height: 88,
+                        color: AppColors.surfaceSubtle,
+                        alignment: Alignment.center,
+                        child: _imageBusy
+                            ? const CircularProgressIndicator()
+                            : _imageBytes == null
+                            ? const Icon(
+                                Icons.inventory_2_outlined,
+                                size: 32,
                                 color: AppColors.inkMuted,
+                              )
+                            : Image.memory(
+                                _imageBytes!,
+                                fit: BoxFit.cover,
+                                width: 88,
+                                height: 88,
+                                errorBuilder: (_, _, _) => const Icon(
+                                  Icons.broken_image_outlined,
+                                  color: AppColors.inkMuted,
+                                ),
                               ),
-                            ),
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Text(
-                          'Product image',
-                          style: TextStyle(fontWeight: FontWeight.w700),
-                        ),
-                        const SizedBox(height: 4),
-                        const Text(
-                          'Choose an image or take a photo. It will be resized for the local catalog.',
-                          style: TextStyle(
-                            color: AppColors.inkSecondary,
-                            fontSize: 12,
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            'Product image',
+                            style: TextStyle(fontWeight: FontWeight.w700),
                           ),
-                        ),
-                        const SizedBox(height: 6),
-                        Wrap(
-                          spacing: 6,
-                          runSpacing: 4,
-                          children: [
-                            TextButton.icon(
-                              onPressed: _imageBusy
-                                  ? null
-                                  : () => _pickProductImage(capture: false),
-                              icon: const Icon(Icons.photo_library_outlined),
-                              label: const Text('Choose'),
+                          const SizedBox(height: 4),
+                          const Text(
+                            'Choose an image or take a photo. It will be resized for the local catalog.',
+                            style: TextStyle(
+                              color: AppColors.inkSecondary,
+                              fontSize: 12,
                             ),
-                            if (widget.canCaptureImage)
+                          ),
+                          const SizedBox(height: 6),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 4,
+                            children: [
                               TextButton.icon(
                                 onPressed: _imageBusy
                                     ? null
-                                    : () => _pickProductImage(capture: true),
-                                icon: const Icon(Icons.photo_camera_outlined),
-                                label: const Text('Take photo'),
+                                    : () => _pickProductImage(capture: false),
+                                icon: const Icon(Icons.photo_library_outlined),
+                                label: const Text('Choose'),
                               ),
-                            if (_imageBytes != null)
-                              TextButton(
-                                onPressed: _imageBusy
-                                    ? null
-                                    : _clearProductImage,
-                                child: const Text('Remove'),
-                              ),
-                          ],
-                        ),
-                      ],
+                              if (widget.canCaptureImage)
+                                TextButton.icon(
+                                  onPressed: _imageBusy
+                                      ? null
+                                      : () => _pickProductImage(capture: true),
+                                  icon: const Icon(Icons.photo_camera_outlined),
+                                  label: const Text('Take photo'),
+                                ),
+                              if (_imageBytes != null)
+                                TextButton(
+                                  onPressed: _imageBusy
+                                      ? null
+                                      : _clearProductImage,
+                                  child: const Text('Remove'),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
+                  ],
+                ),
+                const SizedBox(height: 12),
+              ],
               TextField(
                 controller: _name,
                 autofocus: true,
@@ -2181,35 +2712,37 @@ class _ProductEditorDialogState extends State<_ProductEditorDialog> {
                 value: _active,
                 onChanged: (value) => setState(() => _active = value),
               ),
-              const Divider(),
-              Row(
-                children: [
-                  const Expanded(
-                    child: Text(
-                      'Variants',
-                      style: TextStyle(fontWeight: FontWeight.w700),
+              if (widget.canEditVariants) ...[
+                const Divider(),
+                Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'Variants',
+                        style: TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                    TextButton.icon(
+                      onPressed: () => _editVariant(),
+                      icon: const Icon(Icons.add),
+                      label: const Text('Add'),
+                    ),
+                  ],
+                ),
+                for (final variant in _variants)
+                  ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: Text('${variant['name']}'),
+                    subtitle: Text(
+                      '₱${_ProductEditorDialogState._money(variant['selling_price'])} · ${variant['is_active'] == false ? 'Inactive' : 'Active'}',
+                    ),
+                    trailing: IconButton(
+                      icon: const Icon(Icons.edit_outlined),
+                      onPressed: () => _editVariant(variant),
                     ),
                   ),
-                  TextButton.icon(
-                    onPressed: () => _editVariant(),
-                    icon: const Icon(Icons.add),
-                    label: const Text('Add'),
-                  ),
-                ],
-              ),
-              for (final variant in _variants)
-                ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  title: Text('${variant['name']}'),
-                  subtitle: Text(
-                    '₱${_ProductEditorDialogState._money(variant['selling_price'])} · ${variant['is_active'] == false ? 'Inactive' : 'Active'}',
-                  ),
-                  trailing: IconButton(
-                    icon: const Icon(Icons.edit_outlined),
-                    onPressed: () => _editVariant(variant),
-                  ),
-                ),
+              ],
               if (_error != null)
                 Align(
                   alignment: Alignment.centerLeft,
@@ -2599,14 +3132,300 @@ class _StaffEditorDialogState extends State<_StaffEditorDialog> {
   );
 }
 
+class _CloudStaffEditorDialog extends StatefulWidget {
+  const _CloudStaffEditorDialog({required this.stores, this.member});
+
+  final List<Map<String, dynamic>> stores;
+  final Map<String, dynamic>? member;
+
+  @override
+  State<_CloudStaffEditorDialog> createState() =>
+      _CloudStaffEditorDialogState();
+}
+
+class _CloudStaffEditorDialogState extends State<_CloudStaffEditorDialog> {
+  late final TextEditingController _name;
+  late final TextEditingController _email;
+  final _password = TextEditingController();
+  final _managerPin = TextEditingController();
+  final _confirmManagerPin = TextEditingController();
+  final _posPin = TextEditingController();
+  final _confirmPosPin = TextEditingController();
+  final _selectedStores = <String>{};
+  late String _role;
+  late bool _active;
+  bool _showPasswordField = false;
+  bool _clearManagerPin = false;
+  bool _clearPosPin = false;
+  String? _error;
+
+  bool get _isNew => widget.member == null;
+
+  @override
+  void initState() {
+    super.initState();
+    final member = widget.member ?? const <String, dynamic>{};
+    _name = TextEditingController(text: '${member['name'] ?? ''}');
+    _email = TextEditingController(text: '${member['email'] ?? ''}');
+    _role = switch (member['role']) {
+      'tenant_admin' || 'owner' => 'tenant_admin',
+      'manager' => 'manager',
+      'tenant_user' || 'cashier' => 'tenant_user',
+      _ => 'tenant_user',
+    };
+    _active = member['is_active'] != false;
+    final assignedStores = member['store_uuids'];
+    if (assignedStores is List) {
+      _selectedStores.addAll(assignedStores.map((value) => '$value'));
+    }
+  }
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _email.dispose();
+    _password.dispose();
+    _managerPin.dispose();
+    _confirmManagerPin.dispose();
+    _posPin.dispose();
+    _confirmPosPin.dispose();
+    super.dispose();
+  }
+
+  bool _validPin(String value) =>
+      value.isEmpty || RegExp(r'^\d{4,6}$').hasMatch(value);
+
+  void _save() {
+    final email = _email.text.trim();
+    final password = _password.text;
+    if (_name.text.trim().isEmpty ||
+        !RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(email) ||
+        (_isNew && password.length < 8) ||
+        (_role != 'tenant_admin' && _selectedStores.isEmpty) ||
+        !_validPin(_managerPin.text) ||
+        !_validPin(_posPin.text) ||
+        (_managerPin.text.isNotEmpty &&
+            _managerPin.text != _confirmManagerPin.text) ||
+        (_posPin.text.isNotEmpty && _posPin.text != _confirmPosPin.text) ||
+        (_role == 'tenant_user' && _managerPin.text.isNotEmpty)) {
+      setState(() {
+        _error = 'Check the name, email, password, store assignment, and PIN fields.';
+      });
+      return;
+    }
+    Navigator.pop(context, {
+      'name': _name.text.trim(),
+      'email': email,
+      'role': _role,
+      'is_active': _active,
+      'store_uuids': _role == 'tenant_admin'
+          ? <String>[]
+          : _selectedStores.toList(),
+      if (password.isNotEmpty) 'password': password,
+      if (_managerPin.text.isNotEmpty) 'manager_pin': _managerPin.text,
+      if (_posPin.text.isNotEmpty) 'pos_pin': _posPin.text,
+      if (_clearManagerPin) 'clear_manager_pin': true,
+      if (_clearPosPin) 'clear_pos_pin': true,
+    });
+  }
+
+  Widget _pinField({
+    required String label,
+    required TextEditingController controller,
+    required ValueChanged<String> onChanged,
+  }) => TextField(
+    controller: controller,
+    enabled: label != 'Manager PIN' || _role != 'tenant_user',
+    obscureText: true,
+    keyboardType: TextInputType.number,
+    maxLength: 6,
+    onChanged: onChanged,
+    decoration: InputDecoration(labelText: label, counterText: ''),
+  );
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: Text(_isNew ? 'Add Cloud staff' : 'Edit Cloud staff'),
+    content: SizedBox(
+      width: 480,
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: _name,
+              autofocus: true,
+              textCapitalization: TextCapitalization.words,
+              decoration: const InputDecoration(labelText: 'Name'),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _email,
+              keyboardType: TextInputType.emailAddress,
+              decoration: const InputDecoration(labelText: 'Email'),
+            ),
+            if (_isNew || _showPasswordField) ...[
+              const SizedBox(height: 10),
+              TextField(
+                controller: _password,
+                obscureText: true,
+                decoration: InputDecoration(
+                  labelText: _isNew ? 'Temporary password *' : 'New password',
+                  helperText: _isNew ? 'At least 8 characters' : null,
+                ),
+              ),
+            ] else
+              TextButton(
+                onPressed: () => setState(() => _showPasswordField = true),
+                child: const Text('Change password'),
+              ),
+            const SizedBox(height: 10),
+            DropdownButtonFormField<String>(
+              initialValue: _role,
+              decoration: const InputDecoration(labelText: 'Role'),
+              items: const [
+                DropdownMenuItem(value: 'tenant_admin', child: Text('Owner')),
+                DropdownMenuItem(value: 'manager', child: Text('Manager')),
+                DropdownMenuItem(
+                  value: 'tenant_user',
+                  child: Text('Cashier / Staff'),
+                ),
+              ],
+              onChanged: (value) {
+                if (value == null) return;
+                setState(() {
+                  _role = value;
+                  if (_role == 'tenant_admin') {
+                    _selectedStores.clear();
+                  } else if (_role == 'tenant_user') {
+                    _managerPin.clear();
+                    _confirmManagerPin.clear();
+                    _clearManagerPin = false;
+                  }
+                });
+              },
+            ),
+            if (_role != 'tenant_admin') ...[
+              const SizedBox(height: 10),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  'Assigned stores',
+                  style: Theme.of(context).textTheme.titleSmall,
+                ),
+              ),
+              if (widget.stores.isEmpty)
+                const Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text('No stores are available for assignment.'),
+                ),
+              for (final store in widget.stores)
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text('${store['name']}'),
+                  value: _selectedStores.contains('${store['store_uuid']}'),
+                  onChanged: (selected) {
+                    final uuid = '${store['store_uuid']}';
+                    setState(() {
+                      if (selected == true) {
+                        _selectedStores.add(uuid);
+                      } else {
+                        _selectedStores.remove(uuid);
+                      }
+                    });
+                  },
+                ),
+            ],
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Active'),
+              value: _active,
+              onChanged: (value) => setState(() => _active = value),
+            ),
+            const Divider(),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                'POS and Manager PINs',
+                style: Theme.of(context).textTheme.titleSmall,
+              ),
+            ),
+            _pinField(
+              label: 'Manager PIN',
+              controller: _managerPin,
+              onChanged: (value) => setState(() {
+                if (value.isNotEmpty) _clearManagerPin = false;
+              }),
+            ),
+            if (_managerPin.text.isNotEmpty)
+              _pinField(
+                label: 'Confirm Manager PIN',
+                controller: _confirmManagerPin,
+                onChanged: (_) => setState(() {}),
+              ),
+            if (!_isNew && widget.member?['has_manager_pin'] == true)
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Clear Manager PIN'),
+                value: _clearManagerPin,
+                onChanged: _role == 'tenant_user'
+                    ? null
+                    : (value) =>
+                          setState(() => _clearManagerPin = value == true),
+              ),
+            _pinField(
+              label: 'POS PIN',
+              controller: _posPin,
+              onChanged: (value) => setState(() {
+                if (value.isNotEmpty) _clearPosPin = false;
+              }),
+            ),
+            if (_posPin.text.isNotEmpty)
+              _pinField(
+                label: 'Confirm POS PIN',
+                controller: _confirmPosPin,
+                onChanged: (_) => setState(() {}),
+              ),
+            if (!_isNew && widget.member?['has_pos_pin'] == true)
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Clear POS PIN'),
+                value: _clearPosPin,
+                onChanged: (value) =>
+                    setState(() => _clearPosPin = value == true),
+              ),
+            if (_error != null)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  _error!,
+                  style: const TextStyle(color: AppColors.danger),
+                ),
+              ),
+          ],
+        ),
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Cancel'),
+      ),
+      FilledButton(onPressed: _save, child: const Text('Save staff')),
+    ],
+  );
+}
+
 class _StockMovementDialog extends StatefulWidget {
   const _StockMovementDialog({
     required this.products,
+    required this.cloudMode,
     this.initialProductId,
     this.initialMovementType,
   });
 
   final List<Map<String, dynamic>> products;
+  final bool cloudMode;
   final int? initialProductId;
   final String? initialMovementType;
 
@@ -2651,8 +3470,12 @@ class _StockMovementDialogState extends State<_StockMovementDialog> {
         quantity == null ||
         !quantity.isFinite ||
         quantity <= 0 ||
-        (unitCost != null && (!unitCost.isFinite || unitCost < 0))) {
-      setState(() => _error = 'Enter a product and valid positive quantity.');
+        (unitCost != null && (!unitCost.isFinite || unitCost < 0)) ||
+        (widget.cloudMode && _reason.text.trim().isEmpty)) {
+      setState(
+        () => _error =
+            'Enter a product, positive quantity${widget.cloudMode ? ', and reason' : ''}.',
+      );
       return;
     }
     Navigator.pop(context, {
@@ -2715,13 +3538,16 @@ class _StockMovementDialogState extends State<_StockMovementDialog> {
             decoration: const InputDecoration(labelText: 'Quantity'),
           ),
           const SizedBox(height: 8),
-          TextField(
-            controller: _unitCost,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            decoration: const InputDecoration(
-              labelText: 'Unit cost (optional)',
+          if (!widget.cloudMode)
+            TextField(
+              controller: _unitCost,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+              ),
+              decoration: const InputDecoration(
+                labelText: 'Unit cost (optional)',
+              ),
             ),
-          ),
           const SizedBox(height: 8),
           TextField(
             controller: _batch,
@@ -2737,7 +3563,9 @@ class _StockMovementDialogState extends State<_StockMovementDialog> {
           const SizedBox(height: 8),
           TextField(
             controller: _reason,
-            decoration: const InputDecoration(labelText: 'Reason'),
+            decoration: InputDecoration(
+              labelText: widget.cloudMode ? 'Reason *' : 'Reason',
+            ),
           ),
           if (_error != null)
             Text(_error!, style: const TextStyle(color: AppColors.danger)),
