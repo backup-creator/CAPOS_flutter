@@ -1,5 +1,6 @@
 import 'package:ca_pos_mobile/core/persistence/pos_database.dart';
 import 'package:ca_pos_mobile/features/pos/presentation/home_screen.dart';
+import 'package:ca_pos_mobile/features/pos/presentation/widgets/pos_navigation_sidebar.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -144,31 +145,41 @@ void main() {
   });
 
   testWidgets(
-    'primary navigation adapts to phone, tablet, and desktop widths',
+    'navigation adapts from phone drawer to tablet and desktop sidebar',
     (tester) async {
       _setViewport(tester, const Size(390, 844));
       final database = await _createDatabase(tester);
       addTearDown(() async => tester.runAsync(database.close));
       await _pumpHome(tester, database);
       expect(find.byType(NavigationBar), findsOneWidget);
-      expect(find.byType(NavigationRail), findsNothing);
+      expect(find.byType(PosNavigationSidebar), findsNothing);
       expect(tester.takeException(), isNull);
 
       _setViewport(tester, const Size(760, 900));
       await tester.pumpAndSettle();
       expect(find.byType(NavigationBar), findsNothing);
-      expect(find.byType(NavigationRail), findsOneWidget);
+      expect(find.byType(PosNavigationSidebar), findsOneWidget);
+      expect(
+        tester
+            .widget<PosNavigationSidebar>(find.byType(PosNavigationSidebar))
+            .initiallyExpanded,
+        isFalse,
+      );
+      expect(find.byTooltip('Expand navigation'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
       _setViewport(tester, const Size(1100, 900));
       await tester.pumpAndSettle();
-      final rail = tester.widget<NavigationRail>(find.byType(NavigationRail));
-      expect(rail.extended, isTrue);
+      final sidebar = tester.widget<PosNavigationSidebar>(
+        find.byType(PosNavigationSidebar),
+      );
+      expect(sidebar.initiallyExpanded, isTrue);
+      expect(find.byTooltip('Collapse navigation'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
 
-  testWidgets('drawer filters management links by role and operating mode', (
+  testWidgets('drawer groups role-gated items without duplicate receipts', (
     tester,
   ) async {
     _setViewport(tester, const Size(390, 844));
@@ -180,13 +191,13 @@ void main() {
     expect(find.text('Manager / Owner Tools'), findsOneWidget);
     expect(find.text('Store Backoffice'), findsNothing);
     expect(find.text('Web Admin Portal'), findsNothing);
+    expect(find.text('Catalog & Categories'), findsNothing);
+    expect(find.text('Staff & PINs'), findsNothing);
     expect(
-      find.descendant(
-        of: find.byType(Drawer),
-        matching: find.text('Dashboard'),
-      ),
+      find.descendant(of: find.byType(Drawer), matching: find.text('Receipts')),
       findsNothing,
     );
+    expect(find.text('Receipts'), findsOneWidget);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(find.text('Manager / Owner Tools'), findsNothing);
@@ -196,8 +207,53 @@ void main() {
     await _pumpHome(tester, ownerDatabase);
     await tester.tap(find.byTooltip('Open navigation menu'));
     await tester.pumpAndSettle();
-    expect(find.text('Store Backoffice'), findsOneWidget);
+    expect(find.text('Catalog & Categories'), findsOneWidget);
+    expect(find.text('Staff & PINs'), findsOneWidget);
+    expect(find.text('Backup & Restore'), findsOneWidget);
     expect(find.text('Web Admin Portal'), findsNothing);
+  });
+
+  testWidgets('parked-order drawer item opens the existing device-local flow', (
+    tester,
+  ) async {
+    _setViewport(tester, const Size(390, 844));
+    final database = await _createDatabase(tester);
+    addTearDown(() async => tester.runAsync(database.close));
+    await _pumpHome(tester, database);
+
+    await tester.tap(find.byTooltip('Open navigation menu'));
+    await tester.pumpAndSettle();
+    expect(find.text('Device-local'), findsNWidgets(2));
+    await tester.tap(
+      find.descendant(
+        of: find.byType(Drawer),
+        matching: find.text('Parked Orders'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 100)),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Parked Orders (0)'), findsOneWidget);
+    expect(find.text('No parked orders.'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Dashboard links to existing shift action sheet', (tester) async {
+    _setViewport(tester, const Size(390, 844));
+    final database = await _createDatabase(tester);
+    addTearDown(() async => tester.runAsync(database.close));
+    await _pumpHome(tester, database);
+
+    await tester.tap(find.text('Dashboard').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Shift & cash actions'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('X-Reading'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   test('Web Admin Portal requires an online Cloud management role', () {
@@ -303,7 +359,7 @@ Future<void> _unlock(WidgetTester tester) async {
 void _expectLocked(WidgetTester tester) {
   expect(find.text('Register Locked'), findsOneWidget);
   expect(find.byType(NavigationBar), findsNothing);
-  expect(find.byType(NavigationRail), findsNothing);
+  expect(find.byType(PosNavigationSidebar), findsNothing);
   expect(find.byTooltip('Open navigation menu'), findsNothing);
 }
 

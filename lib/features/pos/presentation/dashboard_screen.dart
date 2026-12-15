@@ -15,6 +15,7 @@ class DashboardScreen extends StatelessWidget {
     required this.online,
     required this.lastCloudRefresh,
     this.onOpenAdminPortal,
+    this.onOpenShiftActions,
     super.key,
   });
 
@@ -31,6 +32,7 @@ class DashboardScreen extends StatelessWidget {
   final bool online;
   final String? lastCloudRefresh;
   final VoidCallback? onOpenAdminPortal;
+  final VoidCallback? onOpenShiftActions;
 
   static double netSales(Map<String, dynamic>? day) {
     final totals = _map(day?['live_totals']);
@@ -137,6 +139,12 @@ class DashboardScreen extends StatelessWidget {
                           onPressed: onOpenAdminPortal,
                           icon: const Icon(Icons.open_in_browser),
                           label: const Text('Web Admin Portal'),
+                        ),
+                      if (onOpenShiftActions != null)
+                        OutlinedButton.icon(
+                          onPressed: onOpenShiftActions,
+                          icon: const Icon(Icons.point_of_sale_outlined),
+                          label: const Text('Shift & cash actions'),
                         ),
                     ],
                   ),
