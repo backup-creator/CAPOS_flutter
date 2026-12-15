@@ -62,6 +62,8 @@ void main() {
         'client_sale_id': 'sale-1',
         'shift_uuid': 'shift-1',
         'status': 'completed',
+        'order_type': 'delivery',
+        'table_label': 'Should not print for delivery',
         'sold_at': '2025-01-01T10:00:00Z',
         'cashier_name': 'Cashier',
         'subtotal': 251,
@@ -118,6 +120,9 @@ void main() {
         expect(lines.join('\n'), contains('SC/PWD ID'));
         expect(lines.join('\n'), contains('VATable Sales'));
         expect(lines.join('\n'), contains('GCASH'));
+        expect(lines.join('\n'), contains('Order Type'));
+        expect(lines.join('\n'), contains('Delivery'));
+        expect(lines.where((line) => line.startsWith('Table')).isEmpty, isTrue);
         expect(lines.join('\n'), contains('LOYALTY POINTS'));
 
         final bytes = builder.buildSaleReceiptBytes(

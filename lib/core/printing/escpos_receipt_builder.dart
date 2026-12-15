@@ -129,6 +129,16 @@ class EscPosReceiptBuilder {
       _pair('Shift ID', sale['shift_uuid'] ?? sale['shift_id']),
       _pair('Date/Time', sale['sold_at'] ?? receipt['created_at']),
       _pair('Cashier', cashierName ?? sale['cashier_name']),
+      if ('${sale['order_type'] ?? ''}'.trim().isNotEmpty)
+        _pair('Order Type', switch ('${sale['order_type']}'.toLowerCase()) {
+          'dine_in' => 'Dine-In',
+          'take_out' => 'Take-Out',
+          'delivery' => 'Delivery',
+          _ => '${sale['order_type']}',
+        }),
+      if ('${sale['table_label'] ?? ''}'.trim().isNotEmpty &&
+          '${sale['order_type']}'.toLowerCase() == 'dine_in')
+        _pair('Table', sale['table_label']),
       _rule(),
       for (final item in items) ..._saleItemLines(item),
       _rule(),

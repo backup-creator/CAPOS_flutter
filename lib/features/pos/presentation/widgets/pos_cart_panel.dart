@@ -185,11 +185,12 @@ class PosCartFooter extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 4),
-          IconButton(
-            tooltip: 'Park current order',
-            onPressed: onPark,
-            icon: const Icon(Icons.pause_circle_outline),
-          ),
+          if (itemCount > 0)
+            IconButton(
+              tooltip: 'Park current order',
+              onPressed: onPark,
+              icon: const Icon(Icons.pause_circle_outline),
+            ),
           IconButton(
             tooltip: 'Parked Orders ($parkedOrderCount)',
             onPressed: onShowParkedOrders,
@@ -199,14 +200,15 @@ class PosCartFooter extends StatelessWidget {
               child: const Icon(Icons.pending_actions_outlined),
             ),
           ),
-          SizedBox(
-            height: 52,
-            child: FilledButton.icon(
-              onPressed: onViewCart,
-              icon: const Icon(Icons.shopping_cart_checkout),
-              label: const Text('View cart'),
+          if (itemCount > 0)
+            SizedBox(
+              height: 52,
+              child: FilledButton.icon(
+                onPressed: onViewCart,
+                icon: const Icon(Icons.shopping_cart_checkout),
+                label: const Text('View cart'),
+              ),
             ),
-          ),
         ],
       ),
     ),

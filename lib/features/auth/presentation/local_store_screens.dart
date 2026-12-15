@@ -6,6 +6,7 @@ import 'package:uuid/uuid.dart';
 
 import '../../../core/persistence/pos_database.dart';
 import '../../../core/security/offline_pin.dart';
+import '../../../shared/presentation/pin_code_keypad.dart';
 import '../../../theme/app_theme.dart';
 
 enum LocalStoreSetupResult { created, restored }
@@ -438,18 +439,12 @@ class LocalStoreUnlockScreen extends StatefulWidget {
 }
 
 class _LocalStoreUnlockScreenState extends State<LocalStoreUnlockScreen> {
-  final _pin = TextEditingController();
+  String _pin = '';
   String? _error;
   bool _busy = false;
 
-  @override
-  void dispose() {
-    _pin.dispose();
-    super.dispose();
-  }
-
   Future<void> _unlock() async {
-    if (!RegExp(r'^\d{4,6}$').hasMatch(_pin.text)) {
+    if (!RegExp(r'^\d{4,6}$').hasMatch(_pin)) {
       setState(() => _error = 'Enter a 4–6 digit PIN.');
       return;
     }
@@ -476,7 +471,7 @@ class _LocalStoreUnlockScreenState extends State<LocalStoreUnlockScreen> {
             verifier['salt'] is String &&
             verifier['hash'] is String &&
             verifyOfflinePin(
-              pin: _pin.text,
+              pin: _pin,
               salt: verifier['salt'] as String,
               expectedHash: verifier['hash'] as String,
             );
@@ -558,17 +553,15 @@ class _LocalStoreUnlockScreenState extends State<LocalStoreUnlockScreen> {
                           'Enter the local manager PIN to continue.',
                           textAlign: TextAlign.center,
                         ),
-                        const SizedBox(height: 20),
-                        TextField(
-                          controller: _pin,
-                          obscureText: true,
-                          keyboardType: TextInputType.number,
-                          maxLength: 6,
-                          onSubmitted: (_) => _unlock(),
-                          decoration: const InputDecoration(
-                            labelText: 'Manager PIN',
-                            counterText: '',
-                            prefixIcon: Icon(Icons.lock_outline),
+                        const SizedBox(height: 16),
+                        SizedBox(
+                          height: 270,
+                          child: PinCodeKeypad(
+                            value: _pin,
+                            onChanged: (value) => setState(() {
+                              _pin = value;
+                              _error = null;
+                            }),
                           ),
                         ),
                         const SizedBox(height: 12),
@@ -582,7 +575,10 @@ class _LocalStoreUnlockScreenState extends State<LocalStoreUnlockScreen> {
                             ),
                           ),
                         FilledButton(
-                          onPressed: _busy ? null : _unlock,
+                          onPressed:
+                              _busy || !RegExp(r'^\d{4,6}$').hasMatch(_pin)
+                              ? null
+                              : _unlock,
                           style: FilledButton.styleFrom(
                             minimumSize: const Size(0, 52),
                           ),

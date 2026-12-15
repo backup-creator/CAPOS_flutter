@@ -1,5 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../../shared/presentation/pos_page_header.dart';
+
 class DashboardScreen extends StatelessWidget {
   const DashboardScreen({
     required this.tenant,
@@ -85,6 +87,20 @@ class DashboardScreen extends StatelessWidget {
         : online
         ? 'Cloud connected'
         : 'Cloud offline';
+    final headerActions = <Widget>[
+      if (onOpenAdminPortal != null)
+        OutlinedButton.icon(
+          onPressed: onOpenAdminPortal,
+          icon: const Icon(Icons.open_in_browser),
+          label: const Text('Web Admin Portal'),
+        ),
+      if (onOpenShiftActions != null)
+        OutlinedButton.icon(
+          onPressed: onOpenShiftActions,
+          icon: const Icon(Icons.point_of_sale_outlined),
+          label: const Text('Shift actions'),
+        ),
+    ];
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -108,45 +124,13 @@ class DashboardScreen extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Wrap(
-                    alignment: WrapAlignment.spaceBetween,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    runSpacing: 12,
-                    spacing: 12,
-                    children: [
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Dashboard',
-                            style: Theme.of(context).textTheme.headlineSmall
-                                ?.copyWith(fontWeight: FontWeight.w800),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            storeName,
-                            style: Theme.of(context).textTheme.titleMedium,
-                          ),
-                          if (storeUuid.isNotEmpty)
-                            Text(
-                              'Branch $storeUuid',
-                              style: Theme.of(context).textTheme.bodySmall,
-                            ),
-                        ],
-                      ),
-                      if (onOpenAdminPortal != null)
-                        OutlinedButton.icon(
-                          onPressed: onOpenAdminPortal,
-                          icon: const Icon(Icons.open_in_browser),
-                          label: const Text('Web Admin Portal'),
-                        ),
-                      if (onOpenShiftActions != null)
-                        OutlinedButton.icon(
-                          onPressed: onOpenShiftActions,
-                          icon: const Icon(Icons.point_of_sale_outlined),
-                          label: const Text('Shift & cash actions'),
-                        ),
-                    ],
+                  PosPageHeader(
+                    icon: Icons.dashboard_outlined,
+                    title: 'Dashboard',
+                    subtitle: storeUuid.isEmpty
+                        ? storeName
+                        : '$storeName · Branch $storeUuid',
+                    actions: headerActions,
                   ),
                   const SizedBox(height: 16),
                   Wrap(

@@ -66,12 +66,52 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(tester.getSize(find.byType(PosProductCard)).height, 226);
+      expect(tester.getSize(find.byType(PosProductCard)).height, 252);
       expect(find.text('Stock 7 pieces'), findsOneWidget);
       expect(tester.takeException(), isNull);
     }
 
     tester.view.resetPhysicalSize();
     tester.view.resetDevicePixelRatio();
+  });
+
+  testWidgets('variant product shows a starting price instead of base price', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: PosProductCard(
+            product: const {
+              'name': 'Americano',
+              'selling_price': 79,
+              'variants': [
+                {'selling_price': 89},
+                {'selling_price': 79},
+              ],
+            },
+            fallbackLabel: 'A',
+            priceLabel: 'From ₱79.00',
+            stockLabel: 'Choose option',
+            stockColor: Colors.green,
+            categoryColor: null,
+            categoryName: '',
+            categoryForeground: (_) => Colors.black,
+            showProductImages: true,
+            showInventory: true,
+            showWholesale: false,
+            outOfStock: false,
+            lowStock: false,
+            expiringSoon: false,
+            onTap: () {},
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('From ₱79.00'), findsOneWidget);
+    expect(find.text('₱79.00'), findsNothing);
+    expect(find.text('Choose option'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }

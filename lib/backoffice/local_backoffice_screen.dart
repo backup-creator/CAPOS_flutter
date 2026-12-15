@@ -28,6 +28,8 @@ import '../core/models/mobile_permissions.dart';
 import '../core/network/mobile_api.dart';
 import '../features/operations/presentation/pin_pad_dialog.dart';
 import '../features/printing/presentation/thermal_print_button.dart';
+import '../shared/presentation/pos_page_header.dart';
+import '../shared/presentation/pos_record_list.dart';
 import '../theme/app_theme.dart';
 
 enum LocalBackofficeSection {
@@ -39,6 +41,14 @@ enum LocalBackofficeSection {
   settings,
   backup,
   reports,
+}
+
+enum LocalBackofficeSettingsArea {
+  posSecurity,
+  store,
+  taxReceipt,
+  printerDevice,
+  backupRestore,
 }
 
 class LocalBackofficeScreen extends StatefulWidget {
@@ -58,6 +68,12 @@ class LocalBackofficeScreen extends StatefulWidget {
     this.onOpenAdminPortal,
     this.onAdjustLoyaltyPoints,
     this.initialSection = LocalBackofficeSection.products,
+    this.initialSettingsArea,
+    this.embedded = false,
+    this.onSectionChanged,
+    this.settingsUnlocked = false,
+    this.onLockSettings,
+    this.onUnlockSettings,
     super.key,
   });
 
@@ -78,6 +94,12 @@ class LocalBackofficeScreen extends StatefulWidget {
   final Future<bool> Function(Map<String, dynamic> adjustment)?
   onAdjustLoyaltyPoints;
   final LocalBackofficeSection initialSection;
+  final LocalBackofficeSettingsArea? initialSettingsArea;
+  final bool embedded;
+  final ValueChanged<LocalBackofficeSection>? onSectionChanged;
+  final bool settingsUnlocked;
+  final VoidCallback? onLockSettings;
+  final VoidCallback? onUnlockSettings;
 
   @override
   State<LocalBackofficeScreen> createState() => _LocalBackofficeScreenState();
@@ -129,10 +151,12 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
   int? _productCategoryFilter;
   bool? _productActiveFilter;
   bool _loading = true;
+  bool _hasLoaded = false;
   bool _working = false;
   bool _isPro = false;
   bool _online = false;
   DateTimeRange? _salesDateRange;
+  late LocalBackofficeSettingsArea _settingsArea;
   StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
 
   PosDatabase get _db => widget.database;
@@ -143,6 +167,25 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
       widget.standalone || _capabilities.canManageCatalog;
   bool get _canAdjustStock => widget.standalone || _capabilities.canAdjustStock;
   bool get _canManageStaff => widget.standalone || _capabilities.canManageStaff;
+  bool get _canManageSettings => const {
+    'tenant_admin',
+    'owner',
+    'manager',
+  }.contains(widget.userRole.toLowerCase());
+  bool get _canManageStoreSettings =>
+      widget.standalone ||
+      const {'tenant_admin', 'owner'}.contains(widget.userRole.toLowerCase());
+
+  List<LocalBackofficeSettingsArea> get _visibleSettingsAreas => [
+    if (_canManageSettings) LocalBackofficeSettingsArea.posSecurity,
+    if (_canManageSettings && _canManageStoreSettings) ...[
+      LocalBackofficeSettingsArea.store,
+      LocalBackofficeSettingsArea.taxReceipt,
+    ],
+    if (_canManageSettings) LocalBackofficeSettingsArea.printerDevice,
+    if (_canManageSettings && widget.standalone)
+      LocalBackofficeSettingsArea.backupRestore,
+  ];
 
   @override
   void initState() {
@@ -152,6 +195,8 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
             widget.initialSection == LocalBackofficeSection.backup
         ? LocalBackofficeSection.products
         : widget.initialSection;
+    _settingsArea =
+        widget.initialSettingsArea ?? LocalBackofficeSettingsArea.posSecurity;
     _online = widget.online;
     if (!widget.standalone) {
       _connectivitySubscription = Connectivity().onConnectivityChanged.listen(
@@ -172,7 +217,42 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
       );
       _checkConnectivity();
     }
-    _load();
+    if (widget.embedded &&
+        _section == LocalBackofficeSection.settings &&
+        !widget.settingsUnlocked) {
+      _loading = false;
+    } else {
+      _load();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant LocalBackofficeScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.initialSection != widget.initialSection) {
+      _section =
+          !widget.standalone &&
+              widget.initialSection == LocalBackofficeSection.backup
+          ? LocalBackofficeSection.products
+          : widget.initialSection;
+    }
+    if (oldWidget.initialSettingsArea != widget.initialSettingsArea &&
+        widget.initialSettingsArea != null) {
+      _settingsArea = widget.initialSettingsArea!;
+    }
+    if (_visibleSettingsAreas.isNotEmpty &&
+        !_visibleSettingsAreas.contains(_settingsArea)) {
+      _settingsArea = _visibleSettingsAreas.first;
+    }
+    if (widget.embedded &&
+        widget.initialSection == LocalBackofficeSection.settings &&
+        widget.settingsUnlocked &&
+        !oldWidget.settingsUnlocked &&
+        !_hasLoaded &&
+        !_loading) {
+      _loading = true;
+      _load();
+    }
   }
 
   Future<void> _checkConnectivity() async {
@@ -199,6 +279,11 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
   }
 
   Future<void> _load() async {
+    if (widget.embedded &&
+        _section == LocalBackofficeSection.settings &&
+        !widget.settingsUnlocked) {
+      return;
+    }
     try {
       final values = await Future.wait([
         _db.products(),
@@ -257,10 +342,14 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
             .toList();
         _isPro = standalone ? entitlements.isPro : cloudEntitlements.isPremium;
         _loading = false;
+        _hasLoaded = true;
       });
     } catch (error) {
       if (!mounted) return;
-      setState(() => _loading = false);
+      setState(() {
+        _loading = false;
+        _hasLoaded = true;
+      });
       _notify('Could not load local backoffice data: $error');
     }
   }
@@ -1102,6 +1191,129 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
     LocalBackofficeSection.reports => _reportsSection(),
   };
 
+  String _settingsAreaLabel(LocalBackofficeSettingsArea area) => switch (area) {
+    LocalBackofficeSettingsArea.posSecurity => 'POS & Security',
+    LocalBackofficeSettingsArea.store => 'Store',
+    LocalBackofficeSettingsArea.taxReceipt => 'Tax & Receipt',
+    LocalBackofficeSettingsArea.printerDevice => 'Printer & Device',
+    LocalBackofficeSettingsArea.backupRestore => 'Backup & Restore',
+  };
+
+  Widget _settingsLockedView() => Center(
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 480),
+      child: Card(
+        margin: const EdgeInsets.all(24),
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.lock_outline,
+                size: 40,
+                color: Theme.of(context).colorScheme.primary,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'Settings Locked',
+                style: Theme.of(context).textTheme.headlineSmall,
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'Verify an Owner or Manager PIN to access the permitted Settings sections.',
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 18),
+              FilledButton.icon(
+                onPressed: widget.onUnlockSettings,
+                icon: const Icon(Icons.lock_open),
+                label: const Text('Unlock Settings'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+
+  Widget _settingsWorkspace() {
+    if (_visibleSettingsAreas.isEmpty) {
+      return const Center(
+        child: Text('Settings are unavailable for this role.'),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Padding(
+          padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
+          child: PosPageHeader(
+            icon: Icons.settings_outlined,
+            title: 'Settings',
+            subtitle: 'Configure store and device behavior.',
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              const Chip(
+                avatar: Icon(Icons.lock_open, size: 18),
+                label: Text('Unlocked · auto-lock in 5 min'),
+              ),
+              OutlinedButton.icon(
+                onPressed: widget.onLockSettings,
+                icon: const Icon(Icons.lock_outline),
+                label: const Text('Lock Settings'),
+              ),
+              if (widget.onOpenAdminPortal != null)
+                TextButton.icon(
+                  onPressed: widget.onOpenAdminPortal,
+                  icon: const Icon(Icons.open_in_browser_outlined),
+                  label: const Text('Web Admin Portal'),
+                ),
+            ],
+          ),
+        ),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Row(
+            children: [
+              for (final area in _visibleSettingsAreas)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: ChoiceChip(
+                    label: Text(_settingsAreaLabel(area)),
+                    selected: _settingsArea == area,
+                    onSelected: (selected) {
+                      if (selected) setState(() => _settingsArea = area);
+                    },
+                  ),
+                ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: switch (_settingsArea) {
+              LocalBackofficeSettingsArea.posSecurity ||
+              LocalBackofficeSettingsArea.store ||
+              LocalBackofficeSettingsArea.taxReceipt ||
+              LocalBackofficeSettingsArea.printerDevice => _settingsSection(),
+              LocalBackofficeSettingsArea.backupRestore => _backupSection(),
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _sectionHeading({
     required String description,
     required VoidCallback? onAdd,
@@ -1236,167 +1448,161 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
         ),
         const SizedBox(height: 8),
         Expanded(
-          child: products.isEmpty
-              ? const Center(child: Text('No matching products.'))
-              : ListView.builder(
-                  itemCount: products.length,
-                  itemBuilder: (context, index) {
-                    final product = products[index];
-                    final category = _categories.where(
-                      (item) => item['id'] == product['category_id'],
-                    );
-                    final categoryName = category.isEmpty
-                        ? 'Uncategorized'
-                        : '${category.first['name']}';
-                    final active = product['is_active'] != false;
-                    final identifiers = [
-                      if ('${product['sku'] ?? ''}'.trim().isNotEmpty)
-                        'SKU ${product['sku']}',
-                      if ('${product['barcode'] ?? ''}'.trim().isNotEmpty)
-                        'Barcode ${product['barcode']}',
-                    ];
-                    final stock = _number(product['stock_qty']);
-                    final semantic =
-                        Theme.of(context).extension<PosSemanticColors>() ??
-                        PosSemanticColors.locked;
-                    final outOfStock =
-                        product['track_inventory'] == true && stock <= 0;
-                    final lowStock =
-                        product['track_inventory'] == true &&
-                        !outOfStock &&
-                        stock <= _number(product['reorder_level']);
-                    final primary = Theme.of(context).colorScheme.primary;
-                    return ListTile(
-                      leading: CircleAvatar(
-                        backgroundColor: active
-                            ? primary.withValues(alpha: 0.10)
-                            : AppColors.surfaceSubtle,
-                        child: product['image_blob'] is Uint8List
-                            ? ClipOval(
-                                child: Image.memory(
-                                  product['image_blob'] as Uint8List,
-                                  width: 40,
-                                  height: 40,
-                                  fit: BoxFit.cover,
-                                  errorBuilder: (_, _, _) => Icon(
-                                    Icons.inventory_2_outlined,
-                                    color: active
-                                        ? primary
-                                        : AppColors.inkMuted,
-                                  ),
-                                ),
-                              )
-                            : Icon(
-                                Icons.inventory_2_outlined,
-                                color: active ? primary : AppColors.inkMuted,
-                              ),
+          child: PosRecordList(
+            itemCount: products.length,
+            emptyLabel: 'No matching products.',
+            itemBuilder: (context, index) {
+              final product = products[index];
+              final category = _categories.where(
+                (item) => item['id'] == product['category_id'],
+              );
+              final categoryName = category.isEmpty
+                  ? 'Uncategorized'
+                  : '${category.first['name']}';
+              final active = product['is_active'] != false;
+              final identifiers = [
+                if ('${product['sku'] ?? ''}'.trim().isNotEmpty)
+                  'SKU ${product['sku']}',
+                if ('${product['barcode'] ?? ''}'.trim().isNotEmpty)
+                  'Barcode ${product['barcode']}',
+              ];
+              final stock = _number(product['stock_qty']);
+              final semantic =
+                  Theme.of(context).extension<PosSemanticColors>() ??
+                  PosSemanticColors.locked;
+              final outOfStock =
+                  product['track_inventory'] == true && stock <= 0;
+              final lowStock =
+                  product['track_inventory'] == true &&
+                  !outOfStock &&
+                  stock <= _number(product['reorder_level']);
+              final primary = Theme.of(context).colorScheme.primary;
+              return ListTile(
+                leading: CircleAvatar(
+                  backgroundColor: active
+                      ? primary.withValues(alpha: 0.10)
+                      : AppColors.surfaceSubtle,
+                  child: product['image_blob'] is Uint8List
+                      ? ClipOval(
+                          child: Image.memory(
+                            product['image_blob'] as Uint8List,
+                            width: 40,
+                            height: 40,
+                            fit: BoxFit.cover,
+                            errorBuilder: (_, _, _) => Icon(
+                              Icons.inventory_2_outlined,
+                              color: active ? primary : AppColors.inkMuted,
+                            ),
+                          ),
+                        )
+                      : Icon(
+                          Icons.inventory_2_outlined,
+                          color: active ? primary : AppColors.inkMuted,
+                        ),
+                ),
+                title: Text('${product['name']}'),
+                subtitle: Text(
+                  '$categoryName · ${identifiers.isEmpty ? 'No SKU/barcode' : identifiers.join(' · ')} · Stock ${stock.toStringAsFixed(2)}',
+                ),
+                trailing: SizedBox(
+                  width: 116,
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      Text(
+                        '₱${_money(product['selling_price'])}',
+                        style: AppTextStyles.price,
                       ),
-                      title: Text('${product['name']}'),
-                      subtitle: Text(
-                        '$categoryName · ${identifiers.isEmpty ? 'No SKU/barcode' : identifiers.join(' · ')} · Stock ${stock.toStringAsFixed(2)}',
-                      ),
-                      trailing: SizedBox(
-                        width: 116,
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: [
-                            Text(
-                              '₱${_money(product['selling_price'])}',
-                              style: AppTextStyles.price,
-                            ),
-                            Text(
-                              active ? 'Active' : 'Inactive',
-                              style: TextStyle(
-                                color: active
-                                    ? semantic.positive
-                                    : AppColors.inkMuted,
-                                fontSize: 12,
-                              ),
-                            ),
-                            DecoratedBox(
-                              decoration: BoxDecoration(
-                                color: outOfStock
-                                    ? AppColors.dangerSoft
-                                    : lowStock
-                                    ? AppColors.warningSoft
-                                    : AppColors.surfaceSubtle,
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 7,
-                                  vertical: 2,
-                                ),
-                                child: Text(
-                                  outOfStock
-                                      ? 'Out of stock'
-                                      : lowStock
-                                      ? 'Low stock · ${stock.toStringAsFixed(2)}'
-                                      : 'Stock ${stock.toStringAsFixed(2)}',
-                                  style: TextStyle(
-                                    fontSize: 10,
-                                    color: outOfStock
-                                        ? semantic.danger
-                                        : lowStock
-                                        ? semantic.warning
-                                        : AppColors.inkSecondary,
-                                  ),
-                                ),
-                              ),
-                            ),
-                            IconButton(
-                              tooltip: 'Change product thumbnail',
-                              visualDensity: VisualDensity.compact,
-                              onPressed: widget.standalone
-                                  ? () => _selectProductImage(product)
-                                  : null,
-                              icon: const Icon(Icons.image_outlined, size: 18),
-                            ),
-                            if (product['image_blob'] != null)
-                              IconButton(
-                                tooltip: 'Clear product thumbnail',
-                                visualDensity: VisualDensity.compact,
-                                onPressed: widget.standalone
-                                    ? () => _clearProductImage(product)
-                                    : null,
-                                icon: const Icon(
-                                  Icons.hide_image_outlined,
-                                  size: 18,
-                                ),
-                              ),
-                            if (!widget.standalone && _canManageCatalog)
-                              PopupMenuButton<String>(
-                                tooltip: 'Product actions',
-                                onSelected: (action) {
-                                  if (action == 'edit') {
-                                    _editProduct(product);
-                                  } else if (action == 'delete') {
-                                    _deleteProduct(product);
-                                  }
-                                },
-                                itemBuilder: (_) => [
-                                  PopupMenuItem(
-                                    enabled: _online,
-                                    value: 'edit',
-                                    child: Text('Edit'),
-                                  ),
-                                  PopupMenuItem(
-                                    enabled: _online,
-                                    value: 'delete',
-                                    child: Text('Archive'),
-                                  ),
-                                ],
-                              ),
-                          ],
+                      Text(
+                        active ? 'Active' : 'Inactive',
+                        style: TextStyle(
+                          color: active
+                              ? semantic.positive
+                              : AppColors.inkMuted,
+                          fontSize: 12,
                         ),
                       ),
-                      onTap: _canManageCatalog && (widget.standalone || _online)
-                          ? () => _editProduct(product)
-                          : null,
-                    );
-                  },
+                      DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: outOfStock
+                              ? AppColors.dangerSoft
+                              : lowStock
+                              ? AppColors.warningSoft
+                              : AppColors.surfaceSubtle,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2,
+                          ),
+                          child: Text(
+                            outOfStock
+                                ? 'Out of stock'
+                                : lowStock
+                                ? 'Low stock · ${stock.toStringAsFixed(2)}'
+                                : 'Stock ${stock.toStringAsFixed(2)}',
+                            style: TextStyle(
+                              fontSize: 10,
+                              color: outOfStock
+                                  ? semantic.danger
+                                  : lowStock
+                                  ? semantic.warning
+                                  : AppColors.inkSecondary,
+                            ),
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Change product thumbnail',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: widget.standalone
+                            ? () => _selectProductImage(product)
+                            : null,
+                        icon: const Icon(Icons.image_outlined, size: 18),
+                      ),
+                      if (product['image_blob'] != null)
+                        IconButton(
+                          tooltip: 'Clear product thumbnail',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: widget.standalone
+                              ? () => _clearProductImage(product)
+                              : null,
+                          icon: const Icon(Icons.hide_image_outlined, size: 18),
+                        ),
+                      if (!widget.standalone && _canManageCatalog)
+                        PopupMenuButton<String>(
+                          tooltip: 'Product actions',
+                          onSelected: (action) {
+                            if (action == 'edit') {
+                              _editProduct(product);
+                            } else if (action == 'delete') {
+                              _deleteProduct(product);
+                            }
+                          },
+                          itemBuilder: (_) => [
+                            PopupMenuItem(
+                              enabled: _online,
+                              value: 'edit',
+                              child: Text('Edit'),
+                            ),
+                            PopupMenuItem(
+                              enabled: _online,
+                              value: 'delete',
+                              child: Text('Archive'),
+                            ),
+                          ],
+                        ),
+                    ],
+                  ),
                 ),
+                onTap: _canManageCatalog && (widget.standalone || _online)
+                    ? () => _editProduct(product)
+                    : null,
+              );
+            },
+          ),
         ),
       ],
     );
@@ -1611,64 +1817,66 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
           addLabel: 'Add category',
         ),
         Expanded(
-          child: ListView(
-            children: [
-              for (final category in categories)
-                Builder(
-                  builder: (context) {
-                    final count = _products
-                        .where(
-                          (product) =>
-                              product['category_id'] == category['id'] &&
-                              product['is_active'] != false,
-                        )
-                        .length;
-                    return ListTile(
-                      leading: CircleAvatar(
-                        backgroundColor: _colorFromHex(
-                          '${category['color'] ?? '#64748b'}',
-                        ),
-                        child: const Icon(
-                          Icons.category_outlined,
-                          color: Colors.white,
-                        ),
+          child: PosRecordList(
+            itemCount: categories.length,
+            emptyLabel: 'No categories recorded.',
+            itemBuilder: (context, index) {
+              final category = categories[index];
+              return Builder(
+                builder: (context) {
+                  final count = _products
+                      .where(
+                        (product) =>
+                            product['category_id'] == category['id'] &&
+                            product['is_active'] != false,
+                      )
+                      .length;
+                  return ListTile(
+                    leading: CircleAvatar(
+                      backgroundColor: _colorFromHex(
+                        '${category['color'] ?? '#64748b'}',
                       ),
-                      title: Text('${category['name']}'),
-                      subtitle: Text(
-                        '$count active products · ${category['slug']}',
+                      child: const Icon(
+                        Icons.category_outlined,
+                        color: Colors.white,
                       ),
-                      trailing:
-                          _canManageCatalog && (widget.standalone || _online)
-                          ? PopupMenuButton<String>(
-                              onSelected: (action) {
-                                if (action == 'edit') _editCategory(category);
-                                if (action == 'delete') {
-                                  _deleteCategory(category);
-                                }
-                              },
-                              itemBuilder: (_) => [
-                                PopupMenuItem(
-                                  enabled: _online,
-                                  value: 'edit',
-                                  child: Text('Edit'),
-                                ),
-                                PopupMenuItem(
-                                  enabled: _online,
-                                  value: 'delete',
-                                  child: Text('Delete'),
-                                ),
-                              ],
-                            )
-                          : null,
-                      onTap: widget.standalone
-                          ? () => _editCategory(category)
-                          : _canManageCatalog && _online
-                          ? () => _editCategory(category)
-                          : null,
-                    );
-                  },
-                ),
-            ],
+                    ),
+                    title: Text('${category['name']}'),
+                    subtitle: Text(
+                      '$count active products · ${category['slug']}',
+                    ),
+                    trailing:
+                        _canManageCatalog && (widget.standalone || _online)
+                        ? PopupMenuButton<String>(
+                            onSelected: (action) {
+                              if (action == 'edit') _editCategory(category);
+                              if (action == 'delete') {
+                                _deleteCategory(category);
+                              }
+                            },
+                            itemBuilder: (_) => [
+                              PopupMenuItem(
+                                enabled: _online,
+                                value: 'edit',
+                                child: Text('Edit'),
+                              ),
+                              PopupMenuItem(
+                                enabled: _online,
+                                value: 'delete',
+                                child: Text('Delete'),
+                              ),
+                            ],
+                          )
+                        : null,
+                    onTap: widget.standalone
+                        ? () => _editCategory(category)
+                        : _canManageCatalog && _online
+                        ? () => _editCategory(category)
+                        : null,
+                  );
+                },
+              );
+            },
           ),
         ),
       ],
@@ -1743,33 +1951,30 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
           ),
         ),
         Expanded(
-          child: movements.isEmpty
-              ? const Center(child: Text('No stock movements recorded.'))
-              : ListView.builder(
-                  itemCount: movements.length,
-                  itemBuilder: (context, index) {
-                    final movement = movements[index];
-                    final quantity = _number(movement['qty_change']);
-                    return ListTile(
-                      leading: Icon(
-                        quantity >= 0 ? Icons.south_west : Icons.north_east,
-                        color: quantity >= 0
-                            ? AppColors.success
-                            : AppColors.warning,
-                      ),
-                      title: Text(
-                        '${movement['product_name']} · ${movement['movement_type']}',
-                      ),
-                      subtitle: Text(
-                        '${movement['qty_before']} → ${movement['qty_after']} · ${movement['performed_by_name'] ?? 'Staff'} · ${movement['reason'] ?? ''}',
-                      ),
-                      trailing: Text(
-                        '${quantity > 0 ? '+' : ''}${quantity.toStringAsFixed(2)}',
-                        style: AppTextStyles.quantity,
-                      ),
-                    );
-                  },
+          child: PosRecordList(
+            itemCount: movements.length,
+            emptyLabel: 'No stock movements recorded.',
+            itemBuilder: (context, index) {
+              final movement = movements[index];
+              final quantity = _number(movement['qty_change']);
+              return ListTile(
+                leading: Icon(
+                  quantity >= 0 ? Icons.south_west : Icons.north_east,
+                  color: quantity >= 0 ? AppColors.success : AppColors.warning,
                 ),
+                title: Text(
+                  '${movement['product_name']} · ${movement['movement_type']}',
+                ),
+                subtitle: Text(
+                  '${movement['qty_before']} → ${movement['qty_after']} · ${movement['performed_by_name'] ?? 'Staff'} · ${movement['reason'] ?? ''}',
+                ),
+                trailing: Text(
+                  '${quantity > 0 ? '+' : ''}${quantity.toStringAsFixed(2)}',
+                  style: AppTextStyles.quantity,
+                ),
+              );
+            },
+          ),
         ),
       ],
     );
@@ -1788,35 +1993,32 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
         ),
       ),
       Expanded(
-        child: _drawerMovements.isEmpty
-            ? const Center(child: Text('No cash drawer movements recorded.'))
-            : ListView.builder(
-                itemCount: _drawerMovements.length,
-                itemBuilder: (context, index) {
-                  final movement = _drawerMovements[index];
-                  final amount = _number(movement['amount_centavos']) / 100;
-                  return ListTile(
-                    leading: Icon(
-                      amount >= 0 ? Icons.south_west : Icons.north_east,
-                      color: amount >= 0
-                          ? AppColors.success
-                          : AppColors.warning,
-                    ),
-                    title: Text(
-                      '${movement['movement_type']} · ${amount < 0 ? '-' : '+'}₱${_money(amount.abs())}',
-                      style: AppTextStyles.price,
-                    ),
-                    subtitle: Text(
-                      '${movement['event_key']}\n'
-                      'Shift ${movement['shift_id']} · ${movement['created_at']}\n'
-                      '${movement['authorized_by_role'] ?? movement['source_type']}'
-                      '${movement['authorized_by_user_id'] == null ? '' : ' · User ${movement['authorized_by_user_id']}'}'
-                      '${movement['reason'] == null ? '' : ' · ${movement['reason']}'}',
-                    ),
-                    isThreeLine: true,
-                  );
-                },
+        child: PosRecordList(
+          itemCount: _drawerMovements.length,
+          emptyLabel: 'No cash drawer movements recorded.',
+          itemBuilder: (context, index) {
+            final movement = _drawerMovements[index];
+            final amount = _number(movement['amount_centavos']) / 100;
+            return ListTile(
+              leading: Icon(
+                amount >= 0 ? Icons.south_west : Icons.north_east,
+                color: amount >= 0 ? AppColors.success : AppColors.warning,
               ),
+              title: Text(
+                '${movement['movement_type']} · ${amount < 0 ? '-' : '+'}₱${_money(amount.abs())}',
+                style: AppTextStyles.price,
+              ),
+              subtitle: Text(
+                '${movement['event_key']}\n'
+                'Shift ${movement['shift_id']} · ${movement['created_at']}\n'
+                '${movement['authorized_by_role'] ?? movement['source_type']}'
+                '${movement['authorized_by_user_id'] == null ? '' : ' · User ${movement['authorized_by_user_id']}'}'
+                '${movement['reason'] == null ? '' : ' · ${movement['reason']}'}',
+              ),
+              isThreeLine: true,
+            );
+          },
+        ),
       ),
     ],
   );
@@ -1834,25 +2036,25 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
         addLabel: 'Add staff',
       ),
       Expanded(
-        child: ListView(
-          children: [
-            for (final member in _staff)
-              ListTile(
-                leading: CircleAvatar(
-                  child: Text(_staffInitial(member['name'])),
-                ),
-                title: Text('${member['name']}'),
-                subtitle: Text(
-                  '${member['email'] == null ? '' : '${member['email']} · '}${member['role']} · ${member['is_active'] == false ? 'Inactive' : 'Active'} · POS ${member['has_pos_pin'] == true || _hasPin(member) ? 'PIN set' : 'No PIN'} · Manager ${member['has_manager_pin'] == true ? 'PIN set' : 'No PIN'}',
-                ),
-                trailing: _canManageStaff && (widget.standalone || _online)
-                    ? const Icon(Icons.edit_outlined)
-                    : null,
-                onTap: _canManageStaff && (widget.standalone || _online)
-                    ? () => _editStaff(member)
-                    : null,
+        child: PosRecordList(
+          itemCount: _staff.length,
+          emptyLabel: 'No staff members recorded.',
+          itemBuilder: (context, index) {
+            final member = _staff[index];
+            return ListTile(
+              leading: CircleAvatar(child: Text(_staffInitial(member['name']))),
+              title: Text('${member['name']}'),
+              subtitle: Text(
+                '${member['email'] == null ? '' : '${member['email']} · '}${member['role']} · ${member['is_active'] == false ? 'Inactive' : 'Active'} · POS ${member['has_pos_pin'] == true || _hasPin(member) ? 'PIN set' : 'No PIN'} · Manager ${member['has_manager_pin'] == true ? 'PIN set' : 'No PIN'}',
               ),
-          ],
+              trailing: _canManageStaff && (widget.standalone || _online)
+                  ? const Icon(Icons.edit_outlined)
+                  : null,
+              onTap: _canManageStaff && (widget.standalone || _online)
+                  ? () => _editStaff(member)
+                  : null,
+            );
+          },
         ),
       ),
     ],
@@ -1869,6 +2071,7 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
     standalone: widget.standalone,
     online: _online,
     userRole: widget.userRole,
+    initialArea: widget.embedded ? _settingsArea : widget.initialSettingsArea,
     onSaveWorkspaceSettings: widget.onSaveWorkspaceSettings,
     onReload: _load,
     onSaved: () async {
@@ -1951,8 +2154,77 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget.embedded &&
+        _section == LocalBackofficeSection.settings &&
+        !widget.settingsUnlocked) {
+      return Column(
+        children: [
+          const Padding(
+            padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
+            child: PosPageHeader(
+              icon: Icons.settings_outlined,
+              title: 'Settings',
+              subtitle: 'Configure store and device behavior.',
+            ),
+          ),
+          Expanded(child: _settingsLockedView()),
+        ],
+      );
+    }
     if (_loading) {
+      if (widget.embedded) {
+        return const Center(child: CircularProgressIndicator());
+      }
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    if (widget.embedded && _section == LocalBackofficeSection.settings) {
+      return _settingsWorkspace();
+    }
+    if (widget.embedded) {
+      final isCatalogSection =
+          _section == LocalBackofficeSection.products ||
+          _section == LocalBackofficeSection.categories;
+      return Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+            child: PosPageHeader(
+              icon: isCatalogSection
+                  ? Icons.category_outlined
+                  : _icons[_section.index],
+              title: isCatalogSection
+                  ? 'Catalog & Categories'
+                  : _labels[_section.index],
+            ),
+          ),
+          if (isCatalogSection)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: SegmentedButton<LocalBackofficeSection>(
+                  segments: const [
+                    ButtonSegment(
+                      value: LocalBackofficeSection.products,
+                      label: Text('Products'),
+                    ),
+                    ButtonSegment(
+                      value: LocalBackofficeSection.categories,
+                      label: Text('Categories'),
+                    ),
+                  ],
+                  selected: {_section},
+                  onSelectionChanged: (value) {
+                    final section = value.first;
+                    setState(() => _section = section);
+                    widget.onSectionChanged?.call(section);
+                  },
+                ),
+              ),
+            ),
+          Expanded(child: _sectionBody()),
+        ],
+      );
     }
     final sections = _visibleSections;
     final selectedIndex = sections.indexOf(_section);
@@ -1962,6 +2234,12 @@ class _LocalBackofficeScreenState extends State<LocalBackofficeScreen> {
         automaticallyImplyLeading: !wideNavigation,
         title: Text(_labels[_section.index]),
         actions: [
+          if (widget.settingsUnlocked && widget.onLockSettings != null)
+            IconButton(
+              tooltip: 'Lock Settings',
+              onPressed: widget.onLockSettings,
+              icon: const Icon(Icons.lock_outline),
+            ),
           if (widget.onOpenAdminPortal != null)
             TextButton.icon(
               onPressed: widget.onOpenAdminPortal,
@@ -2484,6 +2762,18 @@ class _ProductEditorDialogState extends State<_ProductEditorDialog> {
     });
   }
 
+  Widget _sectionLabel(String label) => Padding(
+    padding: const EdgeInsets.fromLTRB(0, 12, 0, 8),
+    child: Align(
+      alignment: AlignmentDirectional.centerStart,
+      child: Text(
+        label,
+        style: Theme.of(context).textTheme.titleSmall
+            ?.copyWith(fontWeight: FontWeight.w700),
+      ),
+    ),
+  );
+
   @override
   Widget build(BuildContext context) => AlertDialog(
     title: Text(_isNew ? 'Add product' : 'Edit product'),
@@ -2581,6 +2871,7 @@ class _ProductEditorDialogState extends State<_ProductEditorDialog> {
                 ),
                 const SizedBox(height: 12),
               ],
+              _sectionLabel('Product details'),
               TextField(
                 controller: _name,
                 autofocus: true,
@@ -2631,6 +2922,7 @@ class _ProductEditorDialogState extends State<_ProductEditorDialog> {
                 ],
               ),
               const SizedBox(height: 10),
+              _sectionLabel('Pricing & inventory'),
               Row(
                 children: [
                   Expanded(
@@ -2706,6 +2998,7 @@ class _ProductEditorDialogState extends State<_ProductEditorDialog> {
                     style: TextStyle(color: AppColors.inkSecondary),
                   ),
                 ),
+              _sectionLabel('Availability'),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 title: const Text('Active'),
@@ -2713,6 +3006,7 @@ class _ProductEditorDialogState extends State<_ProductEditorDialog> {
                 onChanged: (value) => setState(() => _active = value),
               ),
               if (widget.canEditVariants) ...[
+                const SizedBox(height: 8),
                 const Divider(),
                 Row(
                   children: [
@@ -2735,7 +3029,7 @@ class _ProductEditorDialogState extends State<_ProductEditorDialog> {
                     contentPadding: EdgeInsets.zero,
                     title: Text('${variant['name']}'),
                     subtitle: Text(
-                      '₱${_ProductEditorDialogState._money(variant['selling_price'])} · ${variant['is_active'] == false ? 'Inactive' : 'Active'}',
+                      '₱${_ProductEditorDialogState._money(variant['selling_price'])} · Stock ${_ProductEditorDialogState._number(variant['stock_qty']).toStringAsFixed(2)} · ${variant['is_active'] == false ? 'Inactive' : 'Active'}',
                     ),
                     trailing: IconButton(
                       icon: const Icon(Icons.edit_outlined),
@@ -2768,6 +3062,9 @@ class _ProductEditorDialogState extends State<_ProductEditorDialog> {
   static String _money(dynamic value) =>
       (value is num ? value.toDouble() : double.tryParse('$value') ?? 0)
           .toStringAsFixed(2);
+
+  static double _number(dynamic value) =>
+      value is num ? value.toDouble() : double.tryParse('$value') ?? 0;
 }
 
 class _VariantEditorDialog extends StatefulWidget {
@@ -2786,6 +3083,7 @@ class _VariantEditorDialogState extends State<_VariantEditorDialog> {
   late final TextEditingController _price;
   late final TextEditingController _cost;
   late final TextEditingController _reorderLevel;
+  late final TextEditingController _stock;
   bool _active = true;
 
   @override
@@ -2800,6 +3098,7 @@ class _VariantEditorDialogState extends State<_VariantEditorDialog> {
     _reorderLevel = TextEditingController(
       text: '${variant['reorder_level'] ?? ''}',
     );
+    _stock = TextEditingController(text: '${variant['stock_qty'] ?? '0'}');
     _active = variant['is_active'] != false;
   }
 
@@ -2811,6 +3110,7 @@ class _VariantEditorDialogState extends State<_VariantEditorDialog> {
     _price.dispose();
     _cost.dispose();
     _reorderLevel.dispose();
+    _stock.dispose();
     super.dispose();
   }
 
@@ -2820,12 +3120,16 @@ class _VariantEditorDialogState extends State<_VariantEditorDialog> {
     final reorderLevel = _reorderLevel.text.trim().isEmpty
         ? null
         : double.tryParse(_reorderLevel.text);
+    final stock = double.tryParse(_stock.text);
     if (_name.text.trim().isEmpty ||
         price == null ||
         price < 0 ||
         (cost != null && (!cost.isFinite || cost < 0)) ||
         (reorderLevel != null &&
-            (!reorderLevel.isFinite || reorderLevel < 0))) {
+            (!reorderLevel.isFinite || reorderLevel < 0)) ||
+        stock == null ||
+        !stock.isFinite ||
+        stock < 0) {
       return;
     }
     Navigator.pop(context, {
@@ -2836,6 +3140,8 @@ class _VariantEditorDialogState extends State<_VariantEditorDialog> {
       'selling_price': price,
       'cost_price': cost,
       'reorder_level': reorderLevel,
+      'stock_qty': stock,
+      'track_inventory': true,
       'is_active': _active,
     });
   }
@@ -2847,9 +3153,21 @@ class _VariantEditorDialogState extends State<_VariantEditorDialog> {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
+          Text(
+            'Variant details',
+            style: Theme.of(context).textTheme.titleSmall
+                ?.copyWith(fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 10),
           TextField(
             controller: _name,
             decoration: const InputDecoration(labelText: 'Name *'),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Pricing',
+            style: Theme.of(context).textTheme.titleSmall
+                ?.copyWith(fontWeight: FontWeight.w700),
           ),
           const SizedBox(height: 8),
           TextField(
@@ -2882,6 +3200,21 @@ class _VariantEditorDialogState extends State<_VariantEditorDialog> {
             decoration: const InputDecoration(
               labelText: 'Reorder level (optional)',
             ),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _stock,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            decoration: const InputDecoration(
+              labelText: 'Initial stock',
+              helperText: 'Use Stock-In & Adjustments after creation.',
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Availability',
+            style: Theme.of(context).textTheme.titleSmall
+                ?.copyWith(fontWeight: FontWeight.w700),
           ),
           const SizedBox(height: 8),
           SwitchListTile(
@@ -3585,6 +3918,7 @@ class _StockMovementDialogState extends State<_StockMovementDialog> {
 class _BackofficeSettingsForm extends StatefulWidget {
   const _BackofficeSettingsForm({
     super.key,
+    this.initialArea,
     required this.database,
     required this.printController,
     required this.storeSettings,
@@ -3599,6 +3933,7 @@ class _BackofficeSettingsForm extends StatefulWidget {
     required this.onSaved,
   });
 
+  final LocalBackofficeSettingsArea? initialArea;
   final PosDatabase database;
   final PosPrintController printController;
   final Map<String, dynamic> storeSettings;
@@ -3670,6 +4005,9 @@ class _BackofficeSettingsFormState extends State<_BackofficeSettingsForm> {
   bool _reloadRequired = false;
   String? _error;
   String? _licenseError;
+
+  bool _showsArea(LocalBackofficeSettingsArea area) =>
+      widget.initialArea == null || widget.initialArea == area;
 
   @override
   void initState() {
@@ -4269,441 +4607,471 @@ class _BackofficeSettingsFormState extends State<_BackofficeSettingsForm> {
           'Managers can change negative-stock and line-void PIN controls. Other cloud workspace fields are shown for reference and require a tenant admin to save.',
         ),
       ],
-      _roleRestrictedWorkspaceEditor(
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              'Store identity',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: _storeName,
-              decoration: const InputDecoration(labelText: 'Store name'),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: _address,
-              decoration: const InputDecoration(labelText: 'Address'),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: _contact,
-              keyboardType: TextInputType.phone,
-              decoration: const InputDecoration(labelText: 'Contact number'),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: _tin,
-              decoration: const InputDecoration(labelText: 'TIN (optional)'),
-            ),
-            const SizedBox(height: 8),
-            DropdownButtonFormField<String>(
-              initialValue: _storeMode,
-              decoration: const InputDecoration(labelText: 'Business POS mode'),
-              items: [
-                for (final entry in _storeModes.entries)
-                  DropdownMenuItem(value: entry.key, child: Text(entry.value)),
-              ],
-              onChanged: (value) {
-                if (value != null) setState(() => _storeMode = value);
-              },
-            ),
-            const SizedBox(height: 18),
-            Text(
-              'Payment methods',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            for (final method in const [
-              ('cash', 'Cash'),
-              ('gcash', 'GCash'),
-              ('maya', 'Maya'),
-              ('bank_transfer', 'Bank transfer'),
-            ])
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(method.$2),
-                value: _paymentMethodEnabled(method.$1),
-                onChanged: (value) => setState(() {
-                  _paymentConfig[method.$1] = {'enabled': value};
-                }),
-              ),
-          ],
-        ),
-      ),
-      const SizedBox(height: 18),
-      Text('This device', style: Theme.of(context).textTheme.titleLarge),
-      const SizedBox(height: 18),
-      Text('License & Plan', style: Theme.of(context).textTheme.titleLarge),
-      const SizedBox(height: 8),
-      Card(
-        child: Padding(
-          padding: const EdgeInsets.all(14),
-          child: Column(
+      if (_showsArea(LocalBackofficeSettingsArea.store))
+        _roleRestrictedWorkspaceEditor(
+          Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Chip(
-                label: Text(_licenseStatus),
-                backgroundColor: _hasProEntitlements
-                    ? AppColors.successSoft
-                    : AppColors.surface,
+              Text(
+                'Store identity',
+                style: Theme.of(context).textTheme.titleMedium,
               ),
-              if (!widget.standalone) ...[
-                const SizedBox(height: 8),
-                Text('Billing status: ${_billingStatus.toUpperCase()}'),
-                Text(
-                  'Enabled modules: ${_cloudEntitlements.enabledModules.join(', ')}',
+              const SizedBox(height: 8),
+              TextField(
+                controller: _storeName,
+                decoration: const InputDecoration(labelText: 'Store name'),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _address,
+                decoration: const InputDecoration(labelText: 'Address'),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _contact,
+                keyboardType: TextInputType.phone,
+                decoration: const InputDecoration(labelText: 'Contact number'),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _tin,
+                decoration: const InputDecoration(labelText: 'TIN (optional)'),
+              ),
+              const SizedBox(height: 8),
+              DropdownButtonFormField<String>(
+                initialValue: _storeMode,
+                decoration: const InputDecoration(
+                  labelText: 'Business POS mode',
                 ),
-                Text(
-                  'Available modules: ${_cloudEntitlements.availableModules.join(', ')}',
-                ),
-              ] else ...[
-                const SizedBox(height: 8),
-                const Text('Store ID'),
-                SelectableText(
-                  _storeUuid,
-                  style: const TextStyle(fontFamily: 'monospace'),
-                ),
-                const SizedBox(height: 8),
-                OutlinedButton.icon(
-                  onPressed: _storeUuid.isEmpty
-                      ? null
-                      : () async {
-                          final messenger = ScaffoldMessenger.of(context);
-                          await Clipboard.setData(
-                            ClipboardData(text: _storeUuid),
-                          );
-                          if (!mounted) return;
-                          messenger.showSnackBar(
-                            const SnackBar(content: Text('Store ID copied')),
-                          );
-                        },
-                  icon: const Icon(Icons.copy),
-                  label: const Text('Copy Store ID'),
-                ),
-                if (_licensee != null) Text('Licensee: $_licensee'),
-                Text(
-                  _licenseExpiresAt == null
-                      ? (_entitlements.isPro
-                            ? 'Expiration: Lifetime'
-                            : 'No active license')
-                      : 'Expires: ${_licenseExpiresAt!.toLocal()}',
-                ),
-                Text(
-                  _entitlements.isPro
-                      ? '$_activeSkuCount SKUs (Unlimited)'
-                      : '$_activeSkuCount / ${StoreEntitlements.freeActiveSkuLimit} SKUs',
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: _licenseKey,
-                  maxLines: 3,
-                  onChanged: (_) {
-                    if (_licenseError != null) {
-                      setState(() => _licenseError = null);
-                    }
-                  },
-                  decoration: const InputDecoration(
-                    labelText: 'License Key',
-                    hintText: 'CAPOS1...',
-                  ),
-                ),
-                if (_licenseError != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 8),
-                    child: Text(
-                      _licenseError!,
-                      style: const TextStyle(color: AppColors.danger),
+                items: [
+                  for (final entry in _storeModes.entries)
+                    DropdownMenuItem(
+                      value: entry.key,
+                      child: Text(entry.value),
                     ),
-                  ),
-                const SizedBox(height: 8),
-                FilledButton(
-                  onPressed: _activatingLicense ? null : _activateLicense,
-                  child: _activatingLicense
-                      ? const Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            ),
-                            SizedBox(width: 10),
-                            Text('Activating...'),
-                          ],
-                        )
-                      : const Text('Activate License'),
+                ],
+                onChanged: (value) {
+                  if (value != null) setState(() => _storeMode = value);
+                },
+              ),
+              const SizedBox(height: 18),
+              Text(
+                'Payment methods',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+              for (final method in const [
+                ('cash', 'Cash'),
+                ('gcash', 'GCash'),
+                ('maya', 'Maya'),
+                ('bank_transfer', 'Bank transfer'),
+              ])
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(method.$2),
+                  value: _paymentMethodEnabled(method.$1),
+                  onChanged: (value) => setState(() {
+                    _paymentConfig[method.$1] = {'enabled': value};
+                  }),
                 ),
-                if (_entitlements.isPro)
-                  TextButton(
-                    onPressed: _removeLicense,
-                    child: const Text('Remove License'),
-                  ),
-              ],
             ],
           ),
         ),
-      ),
-      const SizedBox(height: 18),
-      Text(
-        'Store logo and payment QR images',
-        style: Theme.of(context).textTheme.titleLarge,
-      ),
-      const SizedBox(height: 8),
-      for (final item in const [
-        ('store_logo', 'Store logo', 'store_logo_blob'),
-        ('gcash_qr', 'Static GCash QR', 'gcash_qr_blob'),
-        ('maya_qr', 'Static Maya QR', 'maya_qr_blob'),
-      ])
+      if (_showsArea(LocalBackofficeSettingsArea.printerDevice)) ...[
+        const SizedBox(height: 18),
+        Text('This device', style: Theme.of(context).textTheme.titleLarge),
+        const SizedBox(height: 18),
+        Text('License & Plan', style: Theme.of(context).textTheme.titleLarge),
+        const SizedBox(height: 8),
         Card(
-          child: ListTile(
-            leading: widget.storeSettings[item.$3] is Uint8List
-                ? Image.memory(
-                    widget.storeSettings[item.$3] as Uint8List,
-                    width: 48,
-                    height: 48,
-                    fit: BoxFit.contain,
-                  )
-                : const Icon(Icons.image_outlined),
-            title: Text(item.$2),
-            subtitle: const Text('Stored in this device database'),
-            trailing: Wrap(
-              children: [
-                IconButton(
-                  tooltip: 'Upload ${item.$2}',
-                  onPressed: () => _pickBrandingImage(item.$1),
-                  icon: const Icon(Icons.upload_file),
-                ),
-                IconButton(
-                  tooltip: 'Clear ${item.$2}',
-                  onPressed: () => _clearBrandingImage(item.$1),
-                  icon: const Icon(Icons.delete_outline),
-                ),
-              ],
-            ),
-          ),
-        ),
-      const SizedBox(height: 18),
-      Text('POS appearance', style: Theme.of(context).textTheme.titleLarge),
-      DropdownButtonFormField<String>(
-        initialValue: _posViewMode,
-        decoration: const InputDecoration(labelText: 'POS view mode'),
-        items: const [
-          DropdownMenuItem(value: 'TOUCH_TILE', child: Text('Touch-Tile')),
-          DropdownMenuItem(value: 'SCAN_FIRST', child: Text('Scan-First')),
-        ],
-        onChanged: (value) {
-          if (value != null) setState(() => _posViewMode = value);
-        },
-      ),
-      DropdownButtonFormField<String>(
-        initialValue: _themeSeedKey,
-        decoration: const InputDecoration(labelText: 'Color theme'),
-        items: const [
-          DropdownMenuItem(value: 'EMERALD', child: Text('Tindahan Green')),
-          DropdownMenuItem(value: 'OCEAN', child: Text('Deep Blue')),
-          DropdownMenuItem(value: 'AMBER', child: Text('Warm Gold')),
-          DropdownMenuItem(value: 'SLATE', child: Text('Classic Charcoal')),
-        ],
-        onChanged: (value) {
-          if (value != null) setState(() => _themeSeedKey = value);
-        },
-      ),
-      SwitchListTile(
-        contentPadding: EdgeInsets.zero,
-        title: const Text('Show product images on POS tiles'),
-        value: _showProductImages,
-        onChanged: (value) => setState(() => _showProductImages = value),
-      ),
-      const SizedBox(height: 18),
-      Text(
-        'Printer & Cash Drawer',
-        style: Theme.of(context).textTheme.titleLarge,
-      ),
-      if (!_hasProEntitlements)
-        const Padding(
-          padding: EdgeInsets.only(top: 6),
-          child: Text(
-            'FREE plan includes 58mm printing. 80mm paper and automatic cash drawer kick require CA-POS Pro.',
-          ),
-        ),
-      SwitchListTile(
-        contentPadding: EdgeInsets.zero,
-        title: const Text('Enable automatic thermal receipt printing'),
-        value: _printerEnabled,
-        onChanged: (value) => setState(() => _printerEnabled = value),
-      ),
-      DropdownButtonFormField<String>(
-        initialValue: _printerTransport,
-        decoration: const InputDecoration(labelText: 'Printer transport'),
-        items: [
-          const DropdownMenuItem(value: 'NONE', child: Text('Not configured')),
-          if (!kIsWeb && Platform.isWindows)
-            const DropdownMenuItem(
-              value: 'WINDOWS_SPOOLER',
-              child: Text('Windows Printer Spooler'),
-            ),
-          if (!kIsWeb && Platform.isAndroid)
-            const DropdownMenuItem(
-              value: 'ANDROID_BLUETOOTH',
-              child: Text('Android Bluetooth'),
-            ),
-          if (_printerTransport != 'NONE' &&
-              _printerTransport != 'WINDOWS_SPOOLER' &&
-              _printerTransport != 'ANDROID_BLUETOOTH')
-            DropdownMenuItem(
-              value: _printerTransport,
-              child: Text(_printerTransport),
-            ),
-        ],
-        onChanged: (value) {
-          if (value != null) {
-            setState(() {
-              _printerTransport = value;
-              if (value == 'NONE') _printerTarget.clear();
-            });
-          }
-        },
-      ),
-      const SizedBox(height: 8),
-      Row(
-        children: [
-          Expanded(
-            child: TextField(
-              controller: _printerTarget,
-              decoration: InputDecoration(
-                labelText: _printerTransport == 'ANDROID_BLUETOOTH'
-                    ? 'Paired Bluetooth printer MAC'
-                    : 'Windows printer queue name',
-              ),
-            ),
-          ),
-          const SizedBox(width: 8),
-          OutlinedButton.icon(
-            onPressed: _printerTransport == 'NONE' ? null : _discoverPrinters,
-            icon: const Icon(Icons.search),
-            label: const Text('Discover'),
-          ),
-        ],
-      ),
-      const SizedBox(height: 8),
-      DropdownButtonFormField<int>(
-        initialValue: _printerPaperMm,
-        decoration: const InputDecoration(labelText: 'Thermal paper width'),
-        items: const [
-          DropdownMenuItem(value: 58, child: Text('58mm · 32 columns')),
-          DropdownMenuItem(value: 80, child: Text('80mm · 48 columns')),
-        ],
-        onChanged: (value) {
-          if (value != null) setState(() => _printerPaperMm = value);
-        },
-      ),
-      const SizedBox(height: 8),
-      TextField(
-        controller: _printerFooter,
-        maxLines: 2,
-        decoration: const InputDecoration(labelText: 'Thermal receipt footer'),
-      ),
-      SwitchListTile(
-        contentPadding: EdgeInsets.zero,
-        title: const Text('Open cash drawer on cash sale'),
-        value: _openDrawerOnCash,
-        onChanged: (value) => setState(() => _openDrawerOnCash = value),
-      ),
-      if (_openDrawerOnCash)
-        DropdownButtonFormField<int>(
-          initialValue: _drawerKickPin,
-          decoration: const InputDecoration(labelText: 'Cash drawer kick pin'),
-          items: const [
-            DropdownMenuItem(value: 2, child: Text('Pin 2')),
-            DropdownMenuItem(value: 5, child: Text('Pin 5')),
-          ],
-          onChanged: (value) {
-            if (value != null) setState(() => _drawerKickPin = value);
-          },
-        ),
-      const SizedBox(height: 8),
-      ThermalPrintButton(
-        label: 'Test Print',
-        onPrint: () => widget.printController.printTest(
-          storeName: _storeName.text.trim(),
-          printerSettings: _currentPrinterSettings,
-        ),
-      ),
-      const SizedBox(height: 8),
-      ThermalPrintButton(
-        label: 'Test Drawer Kick',
-        icon: Icons.point_of_sale,
-        onPrint: () =>
-            widget.printController.sendDrawerKick(_currentPrinterSettings),
-      ),
-      const SizedBox(height: 18),
-      Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text('POS controls', style: Theme.of(context).textTheme.titleLarge),
-          const SizedBox(height: 8),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('Allow negative stock'),
-            value: _allowNegative,
-            onChanged: (value) => setState(() => _allowNegative = value),
-          ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('Require Owner / Manager PIN for line voids'),
-            value: _requireVoidPin,
-            onChanged: (value) => setState(() => _requireVoidPin = value),
-          ),
-          _roleRestrictedWorkspaceEditor(
-            Column(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const SizedBox(height: 8),
-                DropdownButtonFormField<String>(
-                  initialValue: _taxRegime == 'VAT_REGISTERED'
-                      ? 'VAT_REGISTERED'
-                      : 'NON_VAT',
-                  decoration: const InputDecoration(
-                    labelText: 'Business tax regime',
+                Chip(
+                  label: Text(_licenseStatus),
+                  backgroundColor: _hasProEntitlements
+                      ? AppColors.successSoft
+                      : AppColors.surface,
+                ),
+                if (!widget.standalone) ...[
+                  const SizedBox(height: 8),
+                  Text('Billing status: ${_billingStatus.toUpperCase()}'),
+                  Text(
+                    'Enabled modules: ${_cloudEntitlements.enabledModules.join(', ')}',
                   ),
-                  items: const [
-                    DropdownMenuItem(
-                      value: 'VAT_REGISTERED',
-                      child: Text('VAT Registered'),
-                    ),
-                    DropdownMenuItem(value: 'NON_VAT', child: Text('Non-VAT')),
-                  ],
-                  onChanged: (value) {
-                    if (value != null) setState(() => _taxRegime = value);
-                  },
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  _taxRegime == 'VAT_REGISTERED'
-                      ? 'VAT is extracted from VAT-inclusive item prices. Eligible SC/PWD items are VAT-exempt and discounted.'
-                      : 'No VAT is added to receipt totals.',
-                  style: const TextStyle(color: AppColors.inkSecondary),
-                ),
-                if (_taxRegime == 'VAT_REGISTERED') ...[
+                  Text(
+                    'Available modules: ${_cloudEntitlements.availableModules.join(', ')}',
+                  ),
+                ] else ...[
+                  const SizedBox(height: 8),
+                  const Text('Store ID'),
+                  SelectableText(
+                    _storeUuid,
+                    style: const TextStyle(fontFamily: 'monospace'),
+                  ),
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    onPressed: _storeUuid.isEmpty
+                        ? null
+                        : () async {
+                            final messenger = ScaffoldMessenger.of(context);
+                            await Clipboard.setData(
+                              ClipboardData(text: _storeUuid),
+                            );
+                            if (!mounted) return;
+                            messenger.showSnackBar(
+                              const SnackBar(content: Text('Store ID copied')),
+                            );
+                          },
+                    icon: const Icon(Icons.copy),
+                    label: const Text('Copy Store ID'),
+                  ),
+                  if (_licensee != null) Text('Licensee: $_licensee'),
+                  Text(
+                    _licenseExpiresAt == null
+                        ? (_entitlements.isPro
+                              ? 'Expiration: Lifetime'
+                              : 'No active license')
+                        : 'Expires: ${_licenseExpiresAt!.toLocal()}',
+                  ),
+                  Text(
+                    _entitlements.isPro
+                        ? '$_activeSkuCount SKUs (Unlimited)'
+                        : '$_activeSkuCount / ${StoreEntitlements.freeActiveSkuLimit} SKUs',
+                  ),
                   const SizedBox(height: 8),
                   TextField(
-                    controller: _vatRate,
-                    keyboardType: const TextInputType.numberWithOptions(
-                      decimal: true,
-                    ),
+                    controller: _licenseKey,
+                    maxLines: 3,
+                    onChanged: (_) {
+                      if (_licenseError != null) {
+                        setState(() => _licenseError = null);
+                      }
+                    },
                     decoration: const InputDecoration(
-                      labelText: 'VAT rate (0–100)',
+                      labelText: 'License Key',
+                      hintText: 'CAPOS1...',
                     ),
                   ),
+                  if (_licenseError != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Text(
+                        _licenseError!,
+                        style: const TextStyle(color: AppColors.danger),
+                      ),
+                    ),
+                  const SizedBox(height: 8),
+                  FilledButton(
+                    onPressed: _activatingLicense ? null : _activateLicense,
+                    child: _activatingLicense
+                        ? const Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              ),
+                              SizedBox(width: 10),
+                              Text('Activating...'),
+                            ],
+                          )
+                        : const Text('Activate License'),
+                  ),
+                  if (_entitlements.isPro)
+                    TextButton(
+                      onPressed: _removeLicense,
+                      child: const Text('Remove License'),
+                    ),
                 ],
               ],
             ),
           ),
-        ],
-      ),
-      if (widget.standalone) ...[
+        ),
+      ],
+      if (_showsArea(LocalBackofficeSettingsArea.store)) ...[
+        const SizedBox(height: 18),
+        Text(
+          'Store logo and payment QR images',
+          style: Theme.of(context).textTheme.titleLarge,
+        ),
+        const SizedBox(height: 8),
+        for (final item in const [
+          ('store_logo', 'Store logo', 'store_logo_blob'),
+          ('gcash_qr', 'Static GCash QR', 'gcash_qr_blob'),
+          ('maya_qr', 'Static Maya QR', 'maya_qr_blob'),
+        ])
+          Card(
+            child: ListTile(
+              leading: widget.storeSettings[item.$3] is Uint8List
+                  ? Image.memory(
+                      widget.storeSettings[item.$3] as Uint8List,
+                      width: 48,
+                      height: 48,
+                      fit: BoxFit.contain,
+                    )
+                  : const Icon(Icons.image_outlined),
+              title: Text(item.$2),
+              subtitle: const Text('Stored in this device database'),
+              trailing: Wrap(
+                children: [
+                  IconButton(
+                    tooltip: 'Upload ${item.$2}',
+                    onPressed: () => _pickBrandingImage(item.$1),
+                    icon: const Icon(Icons.upload_file),
+                  ),
+                  IconButton(
+                    tooltip: 'Clear ${item.$2}',
+                    onPressed: () => _clearBrandingImage(item.$1),
+                    icon: const Icon(Icons.delete_outline),
+                  ),
+                ],
+              ),
+            ),
+          ),
+      ],
+      if (_showsArea(LocalBackofficeSettingsArea.printerDevice)) ...[
+        const SizedBox(height: 18),
+        Text('POS appearance', style: Theme.of(context).textTheme.titleLarge),
+        DropdownButtonFormField<String>(
+          initialValue: _posViewMode,
+          decoration: const InputDecoration(labelText: 'POS view mode'),
+          items: const [
+            DropdownMenuItem(value: 'TOUCH_TILE', child: Text('Touch-Tile')),
+            DropdownMenuItem(value: 'SCAN_FIRST', child: Text('Scan-First')),
+          ],
+          onChanged: (value) {
+            if (value != null) setState(() => _posViewMode = value);
+          },
+        ),
+        DropdownButtonFormField<String>(
+          initialValue: _themeSeedKey,
+          decoration: const InputDecoration(labelText: 'Color theme'),
+          items: const [
+            DropdownMenuItem(value: 'EMERALD', child: Text('Tindahan Green')),
+            DropdownMenuItem(value: 'OCEAN', child: Text('Deep Blue')),
+            DropdownMenuItem(value: 'AMBER', child: Text('Warm Gold')),
+            DropdownMenuItem(value: 'SLATE', child: Text('Classic Charcoal')),
+          ],
+          onChanged: (value) {
+            if (value != null) setState(() => _themeSeedKey = value);
+          },
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Show product images on POS tiles'),
+          value: _showProductImages,
+          onChanged: (value) => setState(() => _showProductImages = value),
+        ),
+        const SizedBox(height: 18),
+        Text(
+          'Printer & Cash Drawer',
+          style: Theme.of(context).textTheme.titleLarge,
+        ),
+        if (!_hasProEntitlements)
+          const Padding(
+            padding: EdgeInsets.only(top: 6),
+            child: Text(
+              'FREE plan includes 58mm printing. 80mm paper and automatic cash drawer kick require CA-POS Pro.',
+            ),
+          ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Enable automatic thermal receipt printing'),
+          value: _printerEnabled,
+          onChanged: (value) => setState(() => _printerEnabled = value),
+        ),
+        DropdownButtonFormField<String>(
+          initialValue: _printerTransport,
+          decoration: const InputDecoration(labelText: 'Printer transport'),
+          items: [
+            const DropdownMenuItem(
+              value: 'NONE',
+              child: Text('Not configured'),
+            ),
+            if (!kIsWeb && Platform.isWindows)
+              const DropdownMenuItem(
+                value: 'WINDOWS_SPOOLER',
+                child: Text('Windows Printer Spooler'),
+              ),
+            if (!kIsWeb && Platform.isAndroid)
+              const DropdownMenuItem(
+                value: 'ANDROID_BLUETOOTH',
+                child: Text('Android Bluetooth'),
+              ),
+            if (_printerTransport != 'NONE' &&
+                _printerTransport != 'WINDOWS_SPOOLER' &&
+                _printerTransport != 'ANDROID_BLUETOOTH')
+              DropdownMenuItem(
+                value: _printerTransport,
+                child: Text(_printerTransport),
+              ),
+          ],
+          onChanged: (value) {
+            if (value != null) {
+              setState(() {
+                _printerTransport = value;
+                if (value == 'NONE') _printerTarget.clear();
+              });
+            }
+          },
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                controller: _printerTarget,
+                decoration: InputDecoration(
+                  labelText: _printerTransport == 'ANDROID_BLUETOOTH'
+                      ? 'Paired Bluetooth printer MAC'
+                      : 'Windows printer queue name',
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton.icon(
+              onPressed: _printerTransport == 'NONE' ? null : _discoverPrinters,
+              icon: const Icon(Icons.search),
+              label: const Text('Discover'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        DropdownButtonFormField<int>(
+          initialValue: _printerPaperMm,
+          decoration: const InputDecoration(labelText: 'Thermal paper width'),
+          items: const [
+            DropdownMenuItem(value: 58, child: Text('58mm · 32 columns')),
+            DropdownMenuItem(value: 80, child: Text('80mm · 48 columns')),
+          ],
+          onChanged: (value) {
+            if (value != null) setState(() => _printerPaperMm = value);
+          },
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _printerFooter,
+          maxLines: 2,
+          decoration: const InputDecoration(
+            labelText: 'Thermal receipt footer',
+          ),
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Open cash drawer on cash sale'),
+          value: _openDrawerOnCash,
+          onChanged: (value) => setState(() => _openDrawerOnCash = value),
+        ),
+        if (_openDrawerOnCash)
+          DropdownButtonFormField<int>(
+            initialValue: _drawerKickPin,
+            decoration: const InputDecoration(
+              labelText: 'Cash drawer kick pin',
+            ),
+            items: const [
+              DropdownMenuItem(value: 2, child: Text('Pin 2')),
+              DropdownMenuItem(value: 5, child: Text('Pin 5')),
+            ],
+            onChanged: (value) {
+              if (value != null) setState(() => _drawerKickPin = value);
+            },
+          ),
+        const SizedBox(height: 8),
+        ThermalPrintButton(
+          label: 'Test Print',
+          onPrint: () => widget.printController.printTest(
+            storeName: _storeName.text.trim(),
+            printerSettings: _currentPrinterSettings,
+          ),
+        ),
+        const SizedBox(height: 8),
+        ThermalPrintButton(
+          label: 'Test Drawer Kick',
+          icon: Icons.point_of_sale,
+          onPrint: () =>
+              widget.printController.sendDrawerKick(_currentPrinterSettings),
+        ),
+      ],
+      if (_showsArea(LocalBackofficeSettingsArea.posSecurity)) ...[
+        const SizedBox(height: 18),
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text('POS controls', style: Theme.of(context).textTheme.titleLarge),
+            const SizedBox(height: 8),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Allow negative stock'),
+              value: _allowNegative,
+              onChanged: (value) => setState(() => _allowNegative = value),
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Require Owner / Manager PIN for line voids'),
+              value: _requireVoidPin,
+              onChanged: (value) => setState(() => _requireVoidPin = value),
+            ),
+          ],
+        ),
+      ],
+      if (_showsArea(LocalBackofficeSettingsArea.taxReceipt))
+        _roleRestrictedWorkspaceEditor(
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const SizedBox(height: 18),
+              Text(
+                'Tax settings',
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
+              const SizedBox(height: 8),
+              DropdownButtonFormField<String>(
+                initialValue: _taxRegime == 'VAT_REGISTERED'
+                    ? 'VAT_REGISTERED'
+                    : 'NON_VAT',
+                decoration: const InputDecoration(
+                  labelText: 'Business tax regime',
+                ),
+                items: const [
+                  DropdownMenuItem(
+                    value: 'VAT_REGISTERED',
+                    child: Text('VAT Registered'),
+                  ),
+                  DropdownMenuItem(value: 'NON_VAT', child: Text('Non-VAT')),
+                ],
+                onChanged: (value) {
+                  if (value != null) setState(() => _taxRegime = value);
+                },
+              ),
+              const SizedBox(height: 6),
+              Text(
+                _taxRegime == 'VAT_REGISTERED'
+                    ? 'VAT is extracted from VAT-inclusive item prices. Eligible SC/PWD items are VAT-exempt and discounted.'
+                    : 'No VAT is added to receipt totals.',
+                style: const TextStyle(color: AppColors.inkSecondary),
+              ),
+              if (_taxRegime == 'VAT_REGISTERED') ...[
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _vatRate,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: const InputDecoration(
+                    labelText: 'VAT rate (0–100)',
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      if (_showsArea(LocalBackofficeSettingsArea.posSecurity) &&
+          widget.standalone) ...[
         const SizedBox(height: 8),
         TextField(
           controller: _discountPinThreshold,
@@ -4737,57 +5105,59 @@ class _BackofficeSettingsFormState extends State<_BackofficeSettingsForm> {
           ),
         ),
       ],
-      const SizedBox(height: 18),
-      _roleRestrictedWorkspaceEditor(
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              'Receipt rules',
-              style: Theme.of(context).textTheme.titleLarge,
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: _header,
-              maxLines: 2,
-              decoration: const InputDecoration(
-                labelText: 'Receipt header line(s)',
+      if (_showsArea(LocalBackofficeSettingsArea.taxReceipt)) ...[
+        const SizedBox(height: 18),
+        _roleRestrictedWorkspaceEditor(
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'Receipt rules',
+                style: Theme.of(context).textTheme.titleLarge,
               ),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: _footer,
-              maxLines: 2,
-              decoration: const InputDecoration(
-                labelText: 'Receipt footer message',
-              ),
-            ),
-            if (widget.standalone) ...[
               const SizedBox(height: 8),
               TextField(
-                controller: _prefix,
+                controller: _header,
+                maxLines: 2,
                 decoration: const InputDecoration(
-                  labelText: 'Receipt number prefix',
+                  labelText: 'Receipt header line(s)',
                 ),
               ),
-            ],
-            const SizedBox(height: 8),
-            DropdownButtonFormField<String>(
-              initialValue: _paperWidth,
-              decoration: const InputDecoration(
-                labelText: 'Default paper width',
+              const SizedBox(height: 8),
+              TextField(
+                controller: _footer,
+                maxLines: 2,
+                decoration: const InputDecoration(
+                  labelText: 'Receipt footer message',
+                ),
               ),
-              items: const [
-                DropdownMenuItem(value: '58mm', child: Text('58mm')),
-                DropdownMenuItem(value: '80mm', child: Text('80mm')),
+              if (widget.standalone) ...[
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _prefix,
+                  decoration: const InputDecoration(
+                    labelText: 'Receipt number prefix',
+                  ),
+                ),
               ],
-              onChanged: (value) {
-                if (value != null) setState(() => _paperWidth = value);
-              },
-            ),
-          ],
+              const SizedBox(height: 8),
+              DropdownButtonFormField<String>(
+                initialValue: _paperWidth,
+                decoration: const InputDecoration(
+                  labelText: 'Default paper width',
+                ),
+                items: const [
+                  DropdownMenuItem(value: '58mm', child: Text('58mm')),
+                  DropdownMenuItem(value: '80mm', child: Text('80mm')),
+                ],
+                onChanged: (value) {
+                  if (value != null) setState(() => _paperWidth = value);
+                },
+              ),
+            ],
+          ),
         ),
-      ),
+      ],
       if (_error != null)
         Padding(
           padding: const EdgeInsets.only(top: 12),

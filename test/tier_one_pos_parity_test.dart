@@ -160,9 +160,87 @@ void main() {
         .first;
     final shape =
         tester.widget<Card>(productCard).shape! as RoundedRectangleBorder;
-    expect(shape.side.color, const Color(0xFFEF4444));
+    expect(shape.side.color, const Color(0xFFE2E8F0));
     expect(find.text('Expiring soon'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('variant picker is a centered dialog on desktop', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1440, 900);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final database = await _createDatabase(
+      products: [
+        {
+          'id': 10,
+          'name': 'Americano',
+          'sku': 'ESP-AMR-1-12',
+          'selling_price': 0,
+          'stock_qty': 0,
+          'track_inventory': true,
+          'has_variants': true,
+          'variants': [
+            {
+              'id': 1,
+              'name': 'Small 12oz',
+              'sku': 'ESP-AMR-1-12',
+              'selling_price': 89,
+              'stock_qty': 5,
+              'track_inventory': true,
+              'is_active': true,
+            },
+            {
+              'id': 2,
+              'name': 'Medium 16oz',
+              'sku': 'ESP-AMR-1-16',
+              'selling_price': 79,
+              'stock_qty': 4,
+              'track_inventory': true,
+              'is_active': true,
+            },
+          ],
+        },
+      ],
+    );
+    addTearDown(() async => tester.runAsync(database.close));
+
+    await _pumpHome(tester, database);
+    await tester.tap(find.text('Americano'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(Dialog), findsOneWidget);
+    expect(find.byType(BottomSheet), findsNothing);
+    expect(find.text('Choose an option'), findsOneWidget);
+    expect(find.text('Small 12oz'), findsOneWidget);
+    expect(find.text('Medium 16oz'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  test('variant initial stock persists with the product', () async {
+    final database = await PosDatabase.open(databasePath: ':memory:');
+    addTearDown(database.close);
+
+    await database.saveProduct({
+      'name': 'Americano',
+      'selling_price': 79,
+      'stock_qty': 0,
+      'track_inventory': true,
+      'variants': [
+        {
+          'name': 'Small 12oz',
+          'selling_price': 89,
+          'stock_qty': 5,
+          'track_inventory': true,
+          'is_active': true,
+        },
+      ],
+    });
+
+    final saved = (await database.products()).single;
+    final variant = (saved['variants'] as List).single as Map;
+    expect(variant['stock_qty'], 5.0);
+    expect(variant['track_inventory'], isTrue);
   });
 
   testWidgets('item notes persist and modifiers can be added and removed', (
@@ -330,7 +408,11 @@ void main() {
             settings: const {},
             database: database,
             storeSettings: const {},
-            printerSettings: const {},
+            printerSettings: const {
+              'printer_enabled': false,
+              'printer_transport': 'FAKE',
+              'printer_target': 'test-printer',
+            },
             printController: PosPrintController(FakePrinterTransport()),
             cloudMode: true,
             onlineActionsAvailable: () => false,
@@ -341,6 +423,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      expect(find.text('Order #Pending'), findsOneWidget);
       expect(
         find.text(
           'Refunds require an active internet connection and are not queued for offline sync.',

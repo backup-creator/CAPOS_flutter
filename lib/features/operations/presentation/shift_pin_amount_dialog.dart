@@ -1,6 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../../../theme/app_theme.dart';
+import '../../../shared/presentation/pin_code_keypad.dart';
 
 class ShiftPinAmountInput {
   const ShiftPinAmountInput({
@@ -59,19 +59,6 @@ class _ShiftPinAmountDialogState extends State<ShiftPinAmountDialog> {
     super.dispose();
   }
 
-  void _key(String value) {
-    setState(() {
-      _error = null;
-      if (value == 'clear') {
-        _pin = '';
-      } else if (value == 'back') {
-        if (_pin.isNotEmpty) _pin = _pin.substring(0, _pin.length - 1);
-      } else if (_pin.length < 6) {
-        _pin += value;
-      }
-    });
-  }
-
   Future<void> _verify() async {
     if (!RegExp(r'^\d{4,6}$').hasMatch(_pin)) {
       setState(() => _error = 'Enter a 4–6 digit PIN.');
@@ -108,8 +95,9 @@ class _ShiftPinAmountDialogState extends State<ShiftPinAmountDialog> {
   Widget build(BuildContext context) {
     final screenSize = MediaQuery.sizeOf(context);
     final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
+    final maximumHeight = PinCodeKeypad.usesPhysicalKeyboard ? 360.0 : 680.0;
     final dialogHeight = (screenSize.height - bottomInset - 32)
-        .clamp(240.0, 680.0)
+        .clamp(240.0, maximumHeight)
         .toDouble();
     return SafeArea(
       top: false,
@@ -135,30 +123,21 @@ class _ShiftPinAmountDialogState extends State<ShiftPinAmountDialog> {
         style: Theme.of(context).textTheme.titleLarge,
         textAlign: TextAlign.center,
       ),
-      const SizedBox(height: 4),
-      Text(
-        List.filled(_pin.length, '●').join(' '),
-        style: Theme.of(context).textTheme.titleLarge,
-      ),
       if (_error != null) ...[
-        const SizedBox(height: 4),
+        const SizedBox(height: 8),
         Text(
           _error!,
           style: TextStyle(color: Theme.of(context).colorScheme.error),
         ),
       ],
-      const SizedBox(height: 4),
+      const SizedBox(height: 8),
       Expanded(
-        child: GridView.count(
-          padding: EdgeInsets.zero,
-          crossAxisCount: 3,
-          childAspectRatio: 1.65,
-          children: [
-            for (var number = 1; number <= 9; number++) _keyButton('$number'),
-            _keyButton('clear', icon: Icons.clear_all),
-            _keyButton('0'),
-            _keyButton('back', icon: Icons.backspace_outlined),
-          ],
+        child: PinCodeKeypad(
+          value: _pin,
+          onChanged: (value) => setState(() {
+            _pin = value;
+            _error = null;
+          }),
         ),
       ),
       const SizedBox(height: 4),
@@ -242,29 +221,6 @@ class _ShiftPinAmountDialogState extends State<ShiftPinAmountDialog> {
           child: const Text('Back to PIN'),
         ),
       ],
-    ),
-  );
-
-  Widget _keyButton(String key, {IconData? icon}) => Padding(
-    padding: const EdgeInsets.all(2),
-    child: OutlinedButton(
-      style: OutlinedButton.styleFrom(
-        backgroundColor: AppColors.surfaceSubtle,
-        foregroundColor: AppColors.inkPrimary,
-        side: const BorderSide(color: AppColors.border),
-        minimumSize: const Size(0, 44),
-        padding: EdgeInsets.zero,
-        visualDensity: VisualDensity.compact,
-      ),
-      onPressed: () => _key(key),
-      child: icon == null
-          ? Text(
-              key,
-              style: AppTextStyles.tabularText(
-                const TextStyle(fontSize: 24, fontWeight: FontWeight.w600),
-              ),
-            )
-          : Icon(icon),
     ),
   );
 }

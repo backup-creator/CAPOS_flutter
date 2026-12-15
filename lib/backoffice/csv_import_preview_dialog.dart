@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../core/csv/pos_csv_service.dart';
+import '../shared/presentation/pos_record_list.dart';
 
 class CsvImportPreviewDialog extends StatefulWidget {
   const CsvImportPreviewDialog({
@@ -153,40 +154,38 @@ class _CsvImportPreviewDialogState extends State<CsvImportPreviewDialog> {
                     ),
                   const SizedBox(height: 6),
                   Expanded(
-                    child: preview == null || preview.rows.isEmpty
-                        ? const Center(child: Text('No product rows found.'))
-                        : ListView.builder(
-                            itemCount: preview.rows.length,
-                            itemBuilder: (context, index) {
-                              final row = preview.rows[index];
-                              final action = row.errors.isNotEmpty
-                                  ? 'Error'
-                                  : !row.isExisting
-                                  ? 'New'
-                                  : switch (_mode) {
-                                      CsvDuplicateMode.failOnDuplicate =>
-                                        'Existing',
-                                      CsvDuplicateMode.skipExisting => 'Skip',
-                                      CsvDuplicateMode.updateExisting =>
-                                        'Update',
-                                    };
-                              return ListTile(
-                                dense: true,
-                                title: Text(
-                                  'Row ${row.rowNumber}: ${row.name.isEmpty ? '(missing name)' : row.name}',
-                                ),
-                                subtitle: Text(
-                                  row.errors.isEmpty
-                                      ? 'SKU ${row.sku ?? '(blank)'} · $action'
-                                      : row.errors
-                                            .map((error) => error.toString())
-                                            .join('\n'),
-                                ),
-                                trailing: Text(action),
-                                isThreeLine: row.errors.isNotEmpty,
-                              );
-                            },
+                    child: PosRecordList(
+                      itemCount: preview?.rows.length ?? 0,
+                      emptyLabel: 'No product rows found.',
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      itemBuilder: (context, index) {
+                        final row = preview!.rows[index];
+                        final action = row.errors.isNotEmpty
+                            ? 'Error'
+                            : !row.isExisting
+                            ? 'New'
+                            : switch (_mode) {
+                                CsvDuplicateMode.failOnDuplicate => 'Existing',
+                                CsvDuplicateMode.skipExisting => 'Skip',
+                                CsvDuplicateMode.updateExisting => 'Update',
+                              };
+                        return ListTile(
+                          dense: true,
+                          title: Text(
+                            'Row ${row.rowNumber}: ${row.name.isEmpty ? '(missing name)' : row.name}',
                           ),
+                          subtitle: Text(
+                            row.errors.isEmpty
+                                ? 'SKU ${row.sku ?? '(blank)'} · $action'
+                                : row.errors
+                                      .map((error) => error.toString())
+                                      .join('\n'),
+                          ),
+                          trailing: Text(action),
+                          isThreeLine: row.errors.isNotEmpty,
+                        );
+                      },
+                    ),
                   ),
                 ],
               ),

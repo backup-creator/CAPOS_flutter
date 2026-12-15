@@ -32,6 +32,8 @@ import '../../operations/presentation/pin_pad_dialog.dart';
 import '../../operations/presentation/shift_pin_amount_dialog.dart';
 import '../../printing/presentation/thermal_print_button.dart';
 import '../../receipts/presentation/receipt_screen.dart';
+import '../../../shared/presentation/pos_page_header.dart';
+import '../../../shared/presentation/pos_record_list.dart';
 import 'dashboard_screen.dart';
 import 'widgets/pos_cart_panel.dart';
 import 'widgets/pos_catalog_grid.dart';
@@ -66,7 +68,10 @@ bool shouldShowWebAdminPortal({
   required String role,
 }) => !standalone && online && isManagerRole(role);
 
-class _HomeScreenState extends ConsumerState<HomeScreen> {
+class _HomeScreenState extends ConsumerState<HomeScreen>
+    with WidgetsBindingObserver {
+  static const _settingsUnlockDuration = Duration(minutes: 5);
+
   final _scaffoldKey = GlobalKey<ScaffoldState>();
   final _search = TextEditingController();
   final _loyaltySearch = TextEditingController();
@@ -95,6 +100,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   List<Map<String, dynamic>> _cartVoidLogs = [];
   double _cumulativeGrandTotal = 0;
   Map<String, dynamic>? _day;
+  Map<String, dynamic>? _latestZReading;
   Map<String, dynamic>? _shift;
   Map<String, dynamic>? _loyaltyProgram;
   Map<String, dynamic>? _customer;
@@ -110,6 +116,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   bool _drawerOpen = false;
   bool _loading = true;
   bool _locked = false;
+  Map<String, dynamic>? _settingsAuthorizedBy;
+  Map<String, dynamic>? _backofficeAuthorizedBy;
+  bool _settingsPinPromptOpen = false;
+  Timer? _settingsUnlockTimer;
   bool _seniorPwd = false;
   bool _loyaltyRedeem = false;
   String? _scPwdId;
@@ -124,6 +134,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   String _orderType = 'take_out';
   String? _tableLabel;
   int _tab = 0;
+  bool _showingBackoffice = false;
+  LocalBackofficeSection _backofficeSection = LocalBackofficeSection.products;
+  PosNavigationAction? _activeNavigationAction;
   int _pending = 0;
   int _lowStockCount = 0;
   Map<String, dynamic> _subscription = {};
@@ -139,13 +152,30 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   String get _activeRole =>
       '${_shift?['cashier_role'] ?? _tenant['role'] ?? ''}'.toLowerCase();
   bool get _isManagerSession => isManagerRole(_activeRole);
+  bool get _canManageBusinessDay =>
+      _isManagerSession ||
+      (_localMode &&
+          _shift == null &&
+          _staff.any((member) => isManagerRole('${member['role'] ?? ''}')));
+  bool get _isWorkflowPane =>
+      _activeNavigationAction == PosNavigationAction.shiftActions ||
+      _activeNavigationAction == PosNavigationAction.pettyCash ||
+      _activeNavigationAction == PosNavigationAction.businessDay;
+  bool get _businessDayClosed =>
+      (_day?['status']?.toString().toLowerCase() == 'closed') ||
+      (_localMode && _day == null && (_latestZReading?.isNotEmpty ?? false));
   bool get _canOpenWebAdminPortal => shouldShowWebAdminPortal(
     standalone: _localMode,
     online: _online,
     role: _activeRole,
   );
   bool get _canSystemPop =>
-      !_locked && (_drawerOpen || (_tab == 0 && _cart.isEmpty));
+      !_locked &&
+      (_drawerOpen ||
+          (!_showingBackoffice &&
+              !_isWorkflowPane &&
+              _tab == 0 &&
+              _cart.isEmpty));
 
   bool get _hasLoyalty =>
       _moduleEnabled('loyalty') && _loyaltyProgram?['is_enabled'] == true;
@@ -216,6 +246,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _load();
     _connectivitySubscription = Connectivity().onConnectivityChanged.listen(
       (results) {
@@ -257,6 +288,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _settingsUnlockTimer?.cancel();
     _connectivitySubscription?.cancel();
     _search.dispose();
     _loyaltySearch.dispose();
@@ -264,6 +297,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     _redeemPoints.dispose();
     _searchFocusNode.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      _lockSettings();
+    }
   }
 
   Future<void> _load() async {
@@ -295,6 +337,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         _db.appData('last_bootstrap_at'),
         _db.appData('subscription'),
         _db.appData('permissions'),
+        _db.appData('latest_z_reading'),
       ]);
       if (!mounted) return;
       final storeSettings = values[11] as Map<String, dynamic>?;
@@ -327,6 +370,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             (values[17] as Map<String, dynamic>?) ?? <String, dynamic>{};
         _backofficePermissions =
             (values[18] as Map<String, dynamic>?) ?? <String, dynamic>{};
+        _latestZReading =
+            (values[19] as Map<String, dynamic>?) ?? <String, dynamic>{};
         _localMode = localProfile != null;
         _remoteStoreUuid = remoteStoreUuid;
         _authorizedRemoteStores = authorizedRemoteStores;
@@ -362,6 +407,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   Future<void> _switchRemoteStore() async {
     if (_localMode || _authorizedRemoteStores.length < 2) return;
+    _lockSettings();
+    _clearBackofficeSession();
     final pendingSales = await _db.pendingSales();
     if (!mounted) return;
     if (pendingSales.isNotEmpty) {
@@ -685,118 +732,227 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     }
   }
 
+  void _selectMainTab(int index) {
+    final refreshBackoffice = _showingBackoffice;
+    setState(() {
+      _tab = index;
+      _showingBackoffice = false;
+      _activeNavigationAction = null;
+    });
+    if (refreshBackoffice) unawaited(_refresh());
+  }
+
+  void _clearBackofficeSession() {
+    if (_showingBackoffice &&
+        _backofficeSection == LocalBackofficeSection.settings) {
+      return;
+    }
+    if (!_showingBackoffice &&
+        _backofficeAuthorizedBy == null &&
+        !_isWorkflowPane) {
+      return;
+    }
+    setState(() {
+      _showingBackoffice = false;
+      _backofficeAuthorizedBy = null;
+      _backofficeSection = LocalBackofficeSection.products;
+      _activeNavigationAction = null;
+    });
+  }
+
+  void _selectBackofficeSection(LocalBackofficeSection section) {
+    setState(() => _backofficeSection = section);
+  }
+
+  void _showBackofficeSection({
+    required LocalBackofficeSection section,
+    required PosNavigationAction action,
+    required Map<String, dynamic>? authorizedBy,
+  }) {
+    setState(() {
+      _backofficeAuthorizedBy = authorizedBy;
+      _backofficeSection = section;
+      _activeNavigationAction = action;
+      _showingBackoffice = true;
+    });
+  }
+
+  void _showWorkflow(PosNavigationAction action) {
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() {
+      _activeNavigationAction = action;
+      _showingBackoffice = false;
+    });
+  }
+
   void _handleNavigationAction(PosNavigationAction action) {
     switch (action) {
       case PosNavigationAction.register:
-        setState(() => _tab = 0);
+        _selectMainTab(0);
       case PosNavigationAction.receipts:
-        setState(() => _tab = 1);
+        _selectMainTab(1);
       case PosNavigationAction.dashboard:
-        setState(() => _tab = 2);
-      case PosNavigationAction.parkedOrders:
-        setState(() => _tab = 0);
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) unawaited(_showParkedOrders());
-        });
+        _selectMainTab(2);
       case PosNavigationAction.shiftActions:
       case PosNavigationAction.pettyCash:
       case PosNavigationAction.businessDay:
-        unawaited(_showShiftDrawer());
+        _showWorkflow(action);
       case PosNavigationAction.catalog:
         unawaited(
-          _openLocalBackoffice(initialSection: LocalBackofficeSection.products),
+          _openLocalBackoffice(
+            initialSection: LocalBackofficeSection.products,
+            navigationAction: action,
+          ),
         );
       case PosNavigationAction.inventory:
         unawaited(
-          _openLocalBackoffice(initialSection: LocalBackofficeSection.stockIn),
+          _openLocalBackoffice(
+            initialSection: LocalBackofficeSection.stockIn,
+            navigationAction: action,
+          ),
         );
       case PosNavigationAction.staff:
         unawaited(
-          _openLocalBackoffice(initialSection: LocalBackofficeSection.staff),
+          _openLocalBackoffice(
+            initialSection: LocalBackofficeSection.staff,
+            navigationAction: action,
+          ),
         );
       case PosNavigationAction.localSummary:
         unawaited(_showLocalOperationsSummary());
-      case PosNavigationAction.posControls:
-      case PosNavigationAction.storeSettings:
-      case PosNavigationAction.printerDevice:
-        unawaited(
-          _openLocalBackoffice(initialSection: LocalBackofficeSection.settings),
-        );
-      case PosNavigationAction.backup:
-        unawaited(
-          _openLocalBackoffice(initialSection: LocalBackofficeSection.backup),
-        );
-      case PosNavigationAction.webAdmin:
-        unawaited(_openAdminPortal('/dashboard'));
+      case PosNavigationAction.settings:
+        unawaited(_openSettings());
       case PosNavigationAction.managerTools:
-        unawaited(_openLocalBackoffice());
+        unawaited(_openLocalBackoffice(navigationAction: action));
       case PosNavigationAction.signOut:
         unawaited(_logout());
     }
   }
 
+  Future<Map<String, dynamic>?> _authorizeSettings() async {
+    final existing = _settingsAuthorizedBy;
+    if (existing != null) {
+      _resetSettingsUnlockTimer();
+      return existing;
+    }
+
+    final pin = await _requestPin('Owner / Manager PIN to unlock Settings');
+    if (!mounted || pin == null) return null;
+    final manager = await _verifyPin(pin, adminOnly: true);
+    if (!mounted) return null;
+    if (manager == null) {
+      _message('Active Owner or Manager PIN not recognized.');
+      return null;
+    }
+
+    setState(() => _settingsAuthorizedBy = manager);
+    _resetSettingsUnlockTimer();
+    return manager;
+  }
+
+  Future<void> _openSettings() async {
+    final manager = _settingsAuthorizedBy;
+    _showBackofficeSection(
+      section: LocalBackofficeSection.settings,
+      action: PosNavigationAction.settings,
+      authorizedBy: manager,
+    );
+    if (manager != null) {
+      _resetSettingsUnlockTimer();
+      return;
+    }
+    await Future<void>.delayed(Duration.zero);
+    if (mounted) await _requestSettingsUnlock();
+  }
+
+  Future<void> _requestSettingsUnlock() async {
+    if (_settingsPinPromptOpen ||
+        !mounted ||
+        !_showingBackoffice ||
+        _backofficeSection != LocalBackofficeSection.settings ||
+        _settingsAuthorizedBy != null) {
+      return;
+    }
+    _settingsPinPromptOpen = true;
+    try {
+      final manager = await _authorizeSettings();
+      if (!mounted || manager == null) return;
+      setState(() => _backofficeAuthorizedBy = manager);
+    } finally {
+      _settingsPinPromptOpen = false;
+    }
+  }
+
+  void _resetSettingsUnlockTimer() {
+    if (_settingsAuthorizedBy == null) return;
+    _settingsUnlockTimer?.cancel();
+    _settingsUnlockTimer = Timer(_settingsUnlockDuration, _lockSettings);
+  }
+
+  void _recordSettingsActivity() => _resetSettingsUnlockTimer();
+
+  void _lockSettings() {
+    _settingsUnlockTimer?.cancel();
+    _settingsUnlockTimer = null;
+    final settingsVisible =
+        _showingBackoffice &&
+        _backofficeSection == LocalBackofficeSection.settings;
+    if (!mounted) {
+      _settingsAuthorizedBy = null;
+      return;
+    }
+    if (settingsVisible && ModalRoute.of(context)?.isCurrent == false) {
+      Navigator.of(context).maybePop();
+    }
+    setState(() {
+      _settingsAuthorizedBy = null;
+      if (settingsVisible) {
+        _backofficeAuthorizedBy = null;
+      }
+    });
+  }
+
   Future<void> _openLocalBackoffice({
     LocalBackofficeSection initialSection = LocalBackofficeSection.products,
+    Map<String, dynamic>? authorizedBy,
+    PosNavigationAction navigationAction = PosNavigationAction.managerTools,
   }) async {
     FocusManager.instance.primaryFocus?.unfocus();
-    await Future<void>.delayed(Duration.zero);
-    if (!mounted) return;
-    final pin = await _requestPin('Owner / Manager PIN for Store Backoffice');
-    if (!mounted || pin == null) return;
-    final manager = await _verifyPin(pin, adminOnly: true);
+    final pin = authorizedBy == null
+        ? await _requestPin('Owner / Manager PIN for Store Backoffice')
+        : null;
+    if (!mounted || (authorizedBy == null && pin == null)) return;
+    final manager = authorizedBy ?? await _verifyPin(pin!, adminOnly: true);
     if (!mounted) return;
     if (manager == null) {
       _message('Active Owner or Manager PIN not recognized.');
       return;
     }
-    await Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(
-        builder: (_) => LocalBackofficeScreen(
-          database: _db,
-          printController: ref.read(posPrintControllerProvider),
-          authorizedBy: manager,
-          standalone: _localMode,
-          online: _online,
-          userRole: '${manager['role'] ?? ''}',
-          permissions: _backofficePermissions,
-          api: _api,
-          onRefreshCloudBootstrap: _refreshRemoteBootstrap,
-          storeName: _activeStoreName,
-          onOpenAdminPortal: !_canOpenWebAdminPortal
-              ? null
-              : () => _openAdminPortal('/settings'),
-          onSaveWorkspaceSettings: (settings) async {
-            final connectivity = await Connectivity().checkConnectivity();
-            if (_localMode ||
-                !_online ||
-                connectivity.every(
-                  (result) => result == ConnectivityResult.none,
-                )) {
-              throw StateError(
-                'Workspace settings require an active internet connection.',
-              );
-            }
-            try {
-              await _api.patchStoreSettings(settings);
-            } on DioException catch (error) {
-              if (error.response?.statusCode == 409) {
-                await _refreshRemoteBootstrap();
-              }
-              rethrow;
-            }
-            await _refreshRemoteBootstrap();
-          },
-          onThemeChanged: (themeSeedKey) {
-            ref.read(themeSeedKeyProvider.notifier).state = themeSeedKey;
-          },
-          onAdjustLoyaltyPoints: _syncPointsAdjustment,
-          initialSection: initialSection,
-        ),
-      ),
+    _showBackofficeSection(
+      section: initialSection,
+      action: navigationAction,
+      authorizedBy: manager,
     );
-    if (!mounted) return;
-    FocusManager.instance.primaryFocus?.unfocus();
-    await _refresh();
+  }
+
+  Future<void> _saveWorkspaceSettings(Map<String, dynamic> settings) async {
+    final connectivity = await Connectivity().checkConnectivity();
+    if (_localMode ||
+        !_online ||
+        connectivity.every((result) => result == ConnectivityResult.none)) {
+      throw StateError(
+        'Workspace settings require an active internet connection.',
+      );
+    }
+    try {
+      await _api.patchStoreSettings(settings);
+    } on DioException catch (error) {
+      if (error.response?.statusCode == 409) {
+        await _refreshRemoteBootstrap();
+      }
+      rethrow;
+    }
+    await _refreshRemoteBootstrap();
   }
 
   Future<void> _showLocalOperationsSummary() async {
@@ -1261,6 +1417,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       ),
     );
     if (!mounted || confirmed != true) return;
+    _lockSettings();
+    _clearBackofficeSession();
 
     String? warning;
     if (!_localMode) {
@@ -1624,6 +1782,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   Future<void> _lock() async {
     FocusManager.instance.primaryFocus?.unfocus();
+    _lockSettings();
+    _clearBackofficeSession();
     setState(() => _locked = true);
   }
 
@@ -1634,8 +1794,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       return;
     }
     if (_locked) return;
+    if (_showingBackoffice) {
+      _selectMainTab(_tab);
+      return;
+    }
+    if (_isWorkflowPane) {
+      _selectMainTab(0);
+      return;
+    }
     if (_tab != 0) {
-      setState(() => _tab = 0);
+      _selectMainTab(0);
       return;
     }
     if (_cart.isEmpty) return;
@@ -1700,97 +1868,298 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     setState(() => _locked = false);
   }
 
-  Future<void> _showShiftDrawer() async {
-    FocusManager.instance.primaryFocus?.unfocus();
-    final action = await showModalBottomSheet<_ShiftDrawerAction>(
-      context: context,
-      showDragHandle: true,
-      builder: (context) => SafeArea(
-        top: false,
-        minimum: const EdgeInsets.only(bottom: 12),
-        child: Wrap(
-          children: [
-            if (_shift == null)
-              const ListTile(
-                leading: Icon(Icons.info_outline),
-                title: Text('No active shift'),
-                subtitle: Text('Start a shift to access shift actions.'),
-              )
-            else
-              ListTile(
-                leading: const Icon(Icons.receipt_long),
-                title: const Text('X-Reading'),
-                subtitle: const Text('View live shift totals'),
-                onTap: () =>
-                    Navigator.pop(context, _ShiftDrawerAction.xReading),
-              ),
-            if (_shift != null) ...[
-              ListTile(
-                leading: const Icon(Icons.add_circle_outline),
-                title: const Text('Cash In · Petty Cash'),
-                onTap: () =>
-                    Navigator.pop(context, _ShiftDrawerAction.pettyCashIn),
-              ),
-              ListTile(
-                leading: const Icon(Icons.remove_circle_outline),
-                title: const Text('Cash Out · Petty Cash'),
-                onTap: () =>
-                    Navigator.pop(context, _ShiftDrawerAction.pettyCashOut),
-              ),
-              ListTile(
-                leading: const Icon(Icons.lock_clock),
-                title: const Text('End Shift'),
-                onTap: () =>
-                    Navigator.pop(context, _ShiftDrawerAction.endShift),
-              ),
-            ],
-            if (_day != null && _isManagerSession)
-              ListTile(
-                leading: const Icon(Icons.summarize),
-                title: const Text('End of Day Z-Reading'),
-                onTap: () => Navigator.pop(context, _ShiftDrawerAction.endDay),
-              ),
-            if (_day != null && _shift == null)
-              ListTile(
-                leading: const Icon(Icons.play_arrow),
-                title: const Text('Start Shift'),
-                onTap: () =>
-                    Navigator.pop(context, _ShiftDrawerAction.startShift),
-              ),
-            if (_day == null && _isManagerSession)
-              ListTile(
-                leading: const Icon(Icons.today),
-                title: const Text('Start Business Day'),
-                onTap: () =>
-                    Navigator.pop(context, _ShiftDrawerAction.startDay),
-              ),
-          ],
+  Widget _workflowWorkspace({
+    required IconData icon,
+    required String title,
+    required String description,
+    required List<Widget> children,
+  }) => Center(
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 900),
+      child: ListView(
+        padding: const EdgeInsets.all(24),
+        children: [
+          PosPageHeader(
+            icon: icon,
+            title: title,
+            subtitle: description,
+            onBack: () => _selectMainTab(0),
+          ),
+          const SizedBox(height: 20),
+          ...children,
+        ],
+      ),
+    ),
+  );
+
+  Widget _workflowActionCard({
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required VoidCallback onTap,
+  }) => Card(
+    child: ListTile(
+      leading: Icon(icon),
+      title: Text(title),
+      subtitle: Text(subtitle),
+      trailing: const Icon(Icons.chevron_right),
+      onTap: onTap,
+    ),
+  );
+
+  Widget _shiftActionsWorkspace() {
+    final shift = _shift;
+    return _workflowWorkspace(
+      icon: Icons.point_of_sale_outlined,
+      title: 'My Shift & X-Reading',
+      description: 'Review your shift or finish counting out.',
+      children: [
+        Card(
+          child: ListTile(
+            leading: const Icon(Icons.badge_outlined),
+            title: Text(shift == null ? 'No active shift' : 'Current shift'),
+            subtitle: Text(
+              shift == null
+                  ? 'Start a shift to begin counter operations.'
+                  : '${shift['cashier_name'] ?? 'Staff'} · Opening float ${_money(_number(shift['opening_cash']))}',
+            ),
+          ),
         ),
+        if (shift != null)
+          _workflowActionCard(
+            icon: Icons.receipt_long_outlined,
+            title: 'View X-Reading',
+            subtitle: 'See live totals for this shift.',
+            onTap: () => unawaited(_showXReading()),
+          ),
+        if (shift != null)
+          _workflowActionCard(
+            icon: Icons.lock_clock,
+            title: 'End Shift',
+            subtitle: 'Count the drawer and close this shift.',
+            onTap: () => unawaited(_endShift()),
+          ),
+        if (shift == null && _day != null)
+          _workflowActionCard(
+            icon: Icons.play_arrow,
+            title: 'Start Shift',
+            subtitle: 'Enter a staff PIN and opening float.',
+            onTap: () => unawaited(_startShift()),
+          ),
+      ],
+    );
+  }
+
+  Widget _pettyCashWorkspace() {
+    final shiftId = '${_shift?['uuid'] ?? ''}';
+    return _workflowWorkspace(
+      icon: Icons.account_balance_wallet_outlined,
+      title: 'Petty Cash & Drawer',
+      description: 'Record cash movements for the active shift.',
+      children: [
+        if (shiftId.isEmpty)
+          const Card(
+            child: ListTile(
+              leading: Icon(Icons.info_outline),
+              title: Text('No active shift'),
+              subtitle: Text(
+                'Start an open shift before recording petty cash movements.',
+              ),
+            ),
+          )
+        else ...[
+          Card(
+            child: FutureBuilder<int>(
+              future: _db.drawerBalanceCentavos(shiftId),
+              builder: (context, snapshot) => ListTile(
+                leading: const Icon(Icons.payments_outlined),
+                title: const Text('Current drawer balance'),
+                subtitle: Text(
+                  snapshot.hasData
+                      ? _money(snapshot.data! / 100)
+                      : 'Loading balance…',
+                ),
+              ),
+            ),
+          ),
+          _workflowActionCard(
+            icon: Icons.add_circle_outline,
+            title: 'Cash In · Petty Cash',
+            subtitle: 'Record a drawer top-up with reason and Manager PIN.',
+            onTap: () =>
+                unawaited(_recordPettyCash(PosPettyCashMovementType.cashIn)),
+          ),
+          _workflowActionCard(
+            icon: Icons.remove_circle_outline,
+            title: 'Cash Out · Petty Cash',
+            subtitle: 'Record an expense with reason and Manager PIN.',
+            onTap: () =>
+                unawaited(_recordPettyCash(PosPettyCashMovementType.cashOut)),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _businessDayWorkspace() {
+    final day = _day;
+    return _workflowWorkspace(
+      icon: Icons.summarize_outlined,
+      title: 'Business Day & Z-Reading',
+      description: 'Close or reopen the business day with an audit trail.',
+      children: [
+        Card(
+          child: ListTile(
+            leading: Icon(
+              _businessDayClosed ? Icons.lock_outline : Icons.today_outlined,
+            ),
+            title: Text(
+              _businessDayClosed ? 'Business day closed' : 'Business day',
+            ),
+            subtitle: Text(
+              '${day?['business_date'] ?? _latestZReading?['business_date'] ?? 'No day started'}',
+            ),
+          ),
+        ),
+        if (_businessDayClosed)
+          _workflowActionCard(
+            icon: Icons.lock_open_outlined,
+            title: 'Reopen Business Day',
+            subtitle: 'Manager / Owner PIN and a reason are required.',
+            onTap: () => unawaited(_reopenBusinessDay()),
+          )
+        else if (day == null)
+          _workflowActionCard(
+            icon: Icons.play_arrow,
+            title: 'Start Business Day',
+            subtitle: 'Open today’s counter with an administrator PIN.',
+            onTap: () => unawaited(_startDay()),
+          )
+        else if (_shift != null) ...[
+          const Card(
+            child: ListTile(
+              leading: Icon(Icons.info_outline),
+              title: Text('End the active shift first'),
+              subtitle: Text(
+                'Count and close the shift before creating the final Z-Reading.',
+              ),
+            ),
+          ),
+          _workflowActionCard(
+            icon: Icons.lock_clock,
+            title: 'End Shift',
+            subtitle: 'The business-day closing action follows shift close.',
+            onTap: () => unawaited(_endShift()),
+          ),
+        ] else
+          _workflowActionCard(
+            icon: Icons.summarize_outlined,
+            title: 'Close Business Day · Z-Reading',
+            subtitle: 'Review totals, print the report, and close the day.',
+            onTap: () => unawaited(_endDay()),
+          ),
+      ],
+    );
+  }
+
+  Future<void> _reopenBusinessDay() async {
+    if (!_canManageBusinessDay) {
+      _message('Only Managers and Owners can reopen a business day.');
+      return;
+    }
+    if (!_localMode && !_online) {
+      _message(
+        'Business-day reopen requires an online Cloud connection. It is not queued offline.',
+      );
+      return;
+    }
+
+    var reopenReason = '';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Reopen Business Day'),
+        content: TextField(
+          autofocus: true,
+          minLines: 2,
+          maxLines: 4,
+          onChanged: (value) => reopenReason = value,
+          decoration: const InputDecoration(
+            labelText: 'Reopen reason',
+            hintText: 'At least 5 characters',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Continue'),
+          ),
+        ],
       ),
     );
-    if (!context.mounted || action == null) return;
-    switch (action) {
-      case _ShiftDrawerAction.xReading:
-        await _showXReading();
-        break;
-      case _ShiftDrawerAction.pettyCashIn:
-        await _recordPettyCash(PosPettyCashMovementType.cashIn);
-        break;
-      case _ShiftDrawerAction.pettyCashOut:
-        await _recordPettyCash(PosPettyCashMovementType.cashOut);
-        break;
-      case _ShiftDrawerAction.endShift:
-        await _endShift();
-        break;
-      case _ShiftDrawerAction.endDay:
-        await _endDay();
-        break;
-      case _ShiftDrawerAction.startShift:
-        await _startShift();
-        break;
-      case _ShiftDrawerAction.startDay:
-        await _startDay();
-        break;
+    if (!mounted || confirmed != true) return;
+    final reason = reopenReason.trim();
+    if (reason.length < 5) {
+      _message('A reopen reason must be at least 5 characters.');
+      return;
+    }
+    final pin = await _requestPin('Manager / Owner PIN to reopen business day');
+    if (pin == null || !context.mounted) return;
+    final member = await _verifyPin(pin, adminOnly: true);
+    if (!context.mounted) return;
+    if (member == null) {
+      _message('Manager / Owner PIN not recognized.');
+      return;
+    }
+
+    if (_localMode) {
+      try {
+        await _db.reopenLocalBusinessDay(
+          reason: reason,
+          reopenedBy: {
+            'id': member['id'],
+            'name': member['name'],
+            'role': member['role'],
+          },
+        );
+        if (!mounted) return;
+        await _refresh();
+        _message('Business day reopened locally.');
+      } on StateError catch (error) {
+        _message(error.message);
+      } on ArgumentError catch (error) {
+        _message('${error.message ?? error}');
+      } catch (error) {
+        _message('Business day could not be reopened locally: $error');
+      }
+      return;
+    }
+
+    try {
+      final result = await _api.post(
+        'business-day/reopen',
+        data: {
+          'pin': pin,
+          'reason': reason,
+          if (_remoteStoreUuid != null) 'store_uuid': _remoteStoreUuid,
+        },
+      );
+      if (!context.mounted) return;
+      final reopened = result['business_day'];
+      if (reopened is Map) {
+        await _db.setBusinessDayForStore(
+          _remoteStoreUuid,
+          Map<String, dynamic>.from(reopened),
+        );
+      }
+      await _refresh();
+      _message('Business day reopened.');
+    } on DioException catch (error) {
+      _message(_serverMessage(error));
     }
   }
 
@@ -1885,7 +2254,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   Future<void> _recordPettyCash(PosPettyCashMovementType movementType) async {
-    if (!_requireOnlineAction()) return;
+    if (!_localMode && !_requireOnlineAction()) return;
     final shift = _shift;
     final shiftId = '${shift?['uuid'] ?? ''}';
     if (shift == null || shiftId.isEmpty) {
@@ -1912,38 +2281,53 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     try {
       final pettyCashId = const Uuid().v4();
       final amountCentavos = (input.amount * 100).round();
-      final recorded = await runOnlineOnlyAction<bool>(
-        available: canRunOnlineAction(online: _online, localMode: _localMode),
-        onMessage: _message,
-        action: () async {
-          final isCashIn = movementType == PosPettyCashMovementType.cashIn;
-          final response = await _api.syncPettyCashMovements([
-            {
-              'id': pettyCashId,
-              'shift_id': shiftId,
-              'movement_type': isCashIn ? 'PETTY_CASH_IN' : 'PETTY_CASH_OUT',
-              'amount_centavos': isCashIn ? amountCentavos : -amountCentavos,
-              'authorized_by_user_id': input.member['id'],
-              'authorized_by_role': input.member['role'],
-              'reason': input.reason,
-            },
-          ]);
-          final failure = _batchSyncFailure(
-            response,
-            requested: 1,
-            action: 'petty cash movement',
-          );
-          if (failure != null) throw StateError(failure);
-          return _db.recordPettyCashMovement(
-            pettyCashId: pettyCashId,
-            shiftId: shiftId,
-            amountCentavos: amountCentavos,
-            movementType: movementType,
-            reason: input.reason,
-            authorizedBy: input.member,
-          );
-        },
-      );
+      final recorded = _localMode
+          ? await _db.recordPettyCashMovement(
+              pettyCashId: pettyCashId,
+              shiftId: shiftId,
+              amountCentavos: amountCentavos,
+              movementType: movementType,
+              reason: input.reason,
+              authorizedBy: input.member,
+            )
+          : await runOnlineOnlyAction<bool>(
+              available: canRunOnlineAction(
+                online: _online,
+                localMode: _localMode,
+              ),
+              onMessage: _message,
+              action: () async {
+                final response = await _api.syncPettyCashMovements([
+                  {
+                    'id': pettyCashId,
+                    'shift_id': shiftId,
+                    'movement_type': isCashIn
+                        ? 'PETTY_CASH_IN'
+                        : 'PETTY_CASH_OUT',
+                    'amount_centavos': isCashIn
+                        ? amountCentavos
+                        : -amountCentavos,
+                    'authorized_by_user_id': input.member['id'],
+                    'authorized_by_role': input.member['role'],
+                    'reason': input.reason,
+                  },
+                ]);
+                final failure = _batchSyncFailure(
+                  response,
+                  requested: 1,
+                  action: 'petty cash movement',
+                );
+                if (failure != null) throw StateError(failure);
+                return _db.recordPettyCashMovement(
+                  pettyCashId: pettyCashId,
+                  shiftId: shiftId,
+                  amountCentavos: amountCentavos,
+                  movementType: movementType,
+                  reason: input.reason,
+                  authorizedBy: input.member,
+                );
+              },
+            );
       if (!context.mounted) return;
       if (recorded == null) return;
       _message(
@@ -2347,36 +2731,106 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   Future<Map<String, dynamic>?> _chooseVariant(
     Map<String, dynamic> product,
     List<Map<String, dynamic>> variants,
-  ) => showModalBottomSheet<Map<String, dynamic>>(
-    context: context,
-    showDragHandle: true,
-    builder: (context) => SafeArea(
-      top: false,
-      minimum: const EdgeInsets.only(bottom: 12),
-      child: ListView(
-        shrinkWrap: true,
-        children: [
-          Padding(
-            padding: const EdgeInsets.all(16),
-            child: Text(
-              'Choose ${product['name']} option',
-              style: Theme.of(context).textTheme.titleLarge,
-            ),
-          ),
-          for (final variant in variants)
-            ListTile(
-              title: Text('${variant['name'] ?? 'Option'}'),
-              subtitle: variant['sku'] == null
-                  ? null
-                  : Text('SKU ${variant['sku']}'),
-              trailing: Text(
-                '₱${_money(variant['selling_price'])}',
-                style: AppTextStyles.price,
-              ),
-              onTap: () => Navigator.pop(context, variant),
-            ),
-        ],
+  ) {
+    final isPhone = MediaQuery.sizeOf(context).width < 600;
+    final picker = _variantPickerContent(product, variants);
+    if (isPhone) {
+      return showModalBottomSheet<Map<String, dynamic>>(
+        context: context,
+        showDragHandle: true,
+        builder: (context) => SafeArea(
+          top: false,
+          minimum: const EdgeInsets.only(bottom: 12),
+          child: picker,
+        ),
+      );
+    }
+    return showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (context) => Dialog(
+        insetPadding: const EdgeInsets.all(24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 520, maxHeight: 620),
+          child: picker,
+        ),
       ),
+    );
+  }
+
+  Widget _variantPickerContent(
+    Map<String, dynamic> product,
+    List<Map<String, dynamic>> variants,
+  ) => ConstrainedBox(
+    constraints: const BoxConstraints(maxHeight: 620),
+    child: ListView(
+      shrinkWrap: true,
+      padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                'Choose an option',
+                style: Theme.of(context).textTheme.titleLarge
+                    ?.copyWith(fontWeight: FontWeight.w700),
+              ),
+            ),
+            IconButton(
+              tooltip: 'Close',
+              onPressed: () => Navigator.of(context).pop(),
+              icon: const Icon(Icons.close),
+            ),
+          ],
+        ),
+        Text(
+          '${product['name']}',
+          style: Theme.of(context).textTheme.bodyMedium
+              ?.copyWith(color: AppColors.inkSecondary),
+        ),
+        const SizedBox(height: 14),
+        for (final variant in variants)
+          Builder(
+            builder: (context) {
+              final stock = _number(variant['stock_qty']);
+              final unavailable =
+                  (variant['track_inventory'] == true ||
+                      product['track_inventory'] == true) &&
+                  stock <= 0;
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Card(
+                  margin: EdgeInsets.zero,
+                  child: ListTile(
+                    enabled: !unavailable,
+                    leading: CircleAvatar(
+                      backgroundColor: unavailable
+                          ? AppColors.dangerSoft
+                          : Theme.of(context).colorScheme.primary
+                                .withValues(alpha: 0.10),
+                      child: Icon(
+                        unavailable ? Icons.block : Icons.local_cafe_outlined,
+                        color: unavailable
+                            ? AppColors.danger
+                            : Theme.of(context).colorScheme.primary,
+                      ),
+                    ),
+                    title: Text('${variant['name'] ?? 'Option'}'),
+                    subtitle: Text(
+                      '${variant['sku'] == null ? 'No SKU' : 'SKU ${variant['sku']}'} · ${unavailable ? 'Out of stock' : 'Stock ${stock.toStringAsFixed(0)}'}',
+                    ),
+                    trailing: Text(
+                      _money(_number(variant['selling_price'])),
+                      style: AppTextStyles.price,
+                    ),
+                    onTap: unavailable
+                        ? null
+                        : () => Navigator.pop(context, variant),
+                  ),
+                ),
+              );
+            },
+          ),
+      ],
     ),
   );
 
@@ -2699,59 +3153,54 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 ),
                 const Divider(height: 1),
                 Expanded(
-                  child: orders.isEmpty
-                      ? const Center(child: Text('No parked orders.'))
-                      : ListView.builder(
-                          itemCount: orders.length,
-                          itemBuilder: (context, index) {
-                            final order = orders[index];
-                            final created = DateTime.tryParse(
-                              '${order['created_at']}',
-                            );
-                            return ListTile(
-                              title: Text('${order['label']}'),
-                              subtitle: Text(
-                                '${order['item_count']} items · ${_money(_parkedTotalCentavos(order) / 100)}'
-                                '${'${order['note'] ?? ''}'.trim().isEmpty ? '' : '\n${order['note']}'}'
-                                '${created == null ? '' : '\n${created.toLocal()}'}',
-                              ),
-                              isThreeLine: true,
-                              trailing: Wrap(
-                                spacing: 4,
-                                children: [
-                                  IconButton(
-                                    tooltip: 'Resume order',
-                                    onPressed: () async {
-                                      Navigator.pop(sheetContext);
-                                      await _resumeParkedOrder(
-                                        '${order['id']}',
-                                      );
-                                    },
-                                    icon: const Icon(Icons.play_arrow),
-                                  ),
-                                  IconButton(
-                                    tooltip: 'Discard order',
-                                    onPressed: () async {
-                                      final discarded =
-                                          await _discardParkedOrder(
-                                            '${order['id']}',
-                                          );
-                                      if (!discarded || !sheetContext.mounted) {
-                                        return;
-                                      }
-                                      orders.removeWhere(
-                                        (candidate) =>
-                                            candidate['id'] == order['id'],
-                                      );
-                                      setSheetState(() {});
-                                    },
-                                    icon: const Icon(Icons.delete_outline),
-                                  ),
-                                ],
-                              ),
-                            );
-                          },
+                  child: PosRecordList(
+                    itemCount: orders.length,
+                    emptyLabel: 'No parked orders.',
+                    itemBuilder: (context, index) {
+                      final order = orders[index];
+                      final created = DateTime.tryParse(
+                        '${order['created_at']}',
+                      );
+                      return ListTile(
+                        title: Text('${order['label']}'),
+                        subtitle: Text(
+                          '${order['item_count']} items · ${_money(_parkedTotalCentavos(order) / 100)}'
+                          '${'${order['note'] ?? ''}'.trim().isEmpty ? '' : '\n${order['note']}'}'
+                          '${created == null ? '' : '\n${created.toLocal()}'}',
                         ),
+                        isThreeLine: true,
+                        trailing: Wrap(
+                          spacing: 4,
+                          children: [
+                            IconButton(
+                              tooltip: 'Resume order',
+                              onPressed: () async {
+                                Navigator.pop(sheetContext);
+                                await _resumeParkedOrder('${order['id']}');
+                              },
+                              icon: const Icon(Icons.play_arrow),
+                            ),
+                            IconButton(
+                              tooltip: 'Discard order',
+                              onPressed: () async {
+                                final discarded = await _discardParkedOrder(
+                                  '${order['id']}',
+                                );
+                                if (!discarded || !sheetContext.mounted) {
+                                  return;
+                                }
+                                orders.removeWhere(
+                                  (candidate) => candidate['id'] == order['id'],
+                                );
+                                setSheetState(() {});
+                              },
+                              icon: const Icon(Icons.delete_outline),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
                 ),
               ],
             ),
@@ -3949,23 +4398,38 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       return;
     }
     FocusManager.instance.primaryFocus?.unfocus();
-    final payment = await showModalBottomSheet<_PaymentResult>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (_) => _CheckoutSheet(
-        total: total,
-        tax: amounts.tax,
-        loyaltyCreditCentavos: loyaltyCreditCentavos,
-        bankTransferEnabled: _paymentMethodEnabled('bank_transfer'),
-        gcashQr: _storeSettings['gcash_qr_blob'] is Uint8List
-            ? _storeSettings['gcash_qr_blob'] as Uint8List
-            : null,
-        mayaQr: _storeSettings['maya_qr_blob'] is Uint8List
-            ? _storeSettings['maya_qr_blob'] as Uint8List
-            : null,
-      ),
+    final checkoutSheet = _CheckoutSheet(
+      total: total,
+      tax: amounts.tax,
+      loyaltyCreditCentavos: loyaltyCreditCentavos,
+      bankTransferEnabled: _paymentMethodEnabled('bank_transfer'),
+      gcashQr: _storeSettings['gcash_qr_blob'] is Uint8List
+          ? _storeSettings['gcash_qr_blob'] as Uint8List
+          : null,
+      mayaQr: _storeSettings['maya_qr_blob'] is Uint8List
+          ? _storeSettings['maya_qr_blob'] as Uint8List
+          : null,
     );
+    final payment = MediaQuery.sizeOf(context).width < 600
+        ? await showModalBottomSheet<_PaymentResult>(
+            context: context,
+            isScrollControlled: true,
+            showDragHandle: true,
+            builder: (_) => checkoutSheet,
+          )
+        : await showDialog<_PaymentResult>(
+            context: context,
+            builder: (_) => Dialog(
+              insetPadding: const EdgeInsets.all(24),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(
+                  maxWidth: 560,
+                  maxHeight: 660,
+                ),
+                child: checkoutSheet,
+              ),
+            ),
+          );
     if (!context.mounted) return;
     if (payment == null) return;
     final now = DateTime.now().toIso8601String();
@@ -4226,27 +4690,26 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       });
       await _refresh();
       if (!mounted || !context.mounted) return;
-      await Navigator.push<void>(
-        context,
-        MaterialPageRoute(
-          builder: (_) => ReceiptScreen(
-            receipt: receipt,
-            settings: {
-              ..._settings,
-              'store_logo_blob': _storeSettings['store_logo_blob'],
-            },
-            database: _db,
-            storeSettings: _storeSettings,
-            printerSettings: _storeSettings,
-            printController: ref.read(posPrintControllerProvider),
-            cloudMode: !_localMode,
-            onlineActionsAvailable: () =>
-                canRunOnlineAction(online: _online, localMode: _localMode),
-            onVoidSale: _voidSale,
-            onRefundSale: _refundSale,
-          ),
-        ),
-      );
+      final printerSettings = PrinterSettings.fromMap(_storeSettings);
+      if (printerSettings.enabled) {
+        try {
+          await ref
+              .read(posPrintControllerProvider)
+              .printSaleReceipt(
+                receipt: receipt,
+                receiptSettings: _settings,
+                storeSettings: _storeSettings,
+                printerSettings: _storeSettings,
+                cashierName: '${sale['cashier_name'] ?? ''}'.trim(),
+                allowDrawerKick: true,
+              );
+          if (!mounted) return;
+          _message('Receipt printed.');
+        } catch (error) {
+          if (!mounted) return;
+          _message('Sale saved, but receipt printing failed: $error');
+        }
+      }
     } on DatabaseException catch (error) {
       _message('The sale could not be saved locally: $error');
     } on DioException catch (error) {
@@ -4254,6 +4717,68 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     } on StateError catch (error) {
       _message(error.message);
     }
+  }
+
+  Future<void> _openReceipt(Map<String, dynamic> receipt) async {
+    final receiptScreen = ReceiptScreen(
+      receipt: receipt,
+      settings: {
+        ..._settings,
+        'store_logo_blob': _storeSettings['store_logo_blob'],
+      },
+      database: _db,
+      storeSettings: _storeSettings,
+      printerSettings: _storeSettings,
+      printController: ref.read(posPrintControllerProvider),
+      cloudMode: !_localMode,
+      onlineActionsAvailable: () =>
+          canRunOnlineAction(online: _online, localMode: _localMode),
+      onVoidSale: _voidSale,
+      onRefundSale: _refundSale,
+    );
+    if (MediaQuery.sizeOf(context).width < 600) {
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        showDragHandle: true,
+        builder: (_) => SafeArea(
+          top: false,
+          child: SizedBox(
+            height: MediaQuery.sizeOf(context).height * 0.92,
+            child: receiptScreen,
+          ),
+        ),
+      );
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (_) => Dialog(
+        insetPadding: const EdgeInsets.all(24),
+        clipBehavior: Clip.antiAlias,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AppRadius.dialog),
+        ),
+        child: Stack(
+          children: [
+            SizedBox(width: 760, height: 660, child: receiptScreen),
+            Positioned(
+              top: 8,
+              right: 8,
+              child: Material(
+                color: AppColors.surface,
+                shape: const CircleBorder(),
+                child: IconButton(
+                  tooltip: 'Close receipt',
+                  onPressed: () => Navigator.of(context).pop(),
+                  icon: const Icon(Icons.close),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Future<Map<String, dynamic>?> _voidSale(
@@ -4525,6 +5050,41 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   double _number(dynamic value) =>
       value is num ? value.toDouble() : double.tryParse('$value') ?? 0;
 
+  Widget _mainWorkspace() {
+    if (_activeNavigationAction == PosNavigationAction.shiftActions) {
+      return _shiftActionsWorkspace();
+    }
+    if (_activeNavigationAction == PosNavigationAction.pettyCash) {
+      return _pettyCashWorkspace();
+    }
+    if (_activeNavigationAction == PosNavigationAction.businessDay) {
+      return _businessDayWorkspace();
+    }
+    return switch (_tab) {
+      0 => _posView(),
+      1 => _historyView(),
+      _ => DashboardScreen(
+        tenant: _tenant,
+        entitlements: _entitlements,
+        subscription: _subscription,
+        storeSettings: _storeSettings,
+        activeStoreUuid: _remoteStoreUuid,
+        businessDay: _day,
+        currentShift: _shift,
+        lowStockCount: _lowStockCount,
+        pendingOfflineSales: _pending,
+        standalone: _localMode,
+        online: _online,
+        lastCloudRefresh: _lastCloudRefresh,
+        onOpenShiftActions: () =>
+            _showWorkflow(PosNavigationAction.shiftActions),
+        onOpenAdminPortal: _canOpenWebAdminPortal
+            ? () => _openAdminPortal('/reports')
+            : null,
+      ),
+    };
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_loading) {
@@ -4548,16 +5108,68 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           onPopInvokedWithResult: (didPop, _) {
             if (!didPop) unawaited(_handleSystemBack());
           },
-          child: Scaffold(
-            key: _scaffoldKey,
-            onDrawerChanged: (open) {
-              if (_drawerOpen != open) setState(() => _drawerOpen = open);
-            },
-            drawerEnableOpenDragGesture: phoneLayout && !_locked,
-            drawer: _locked || !phoneLayout
-                ? null
-                : Drawer(
-                    child: PosNavigationSidebar(
+          child: Listener(
+            onPointerDown: (_) => _recordSettingsActivity(),
+            child: Scaffold(
+              key: _scaffoldKey,
+              onDrawerChanged: (open) {
+                if (_drawerOpen != open) setState(() => _drawerOpen = open);
+              },
+              drawerEnableOpenDragGesture: phoneLayout && !_locked,
+              drawer: _locked || !phoneLayout
+                  ? null
+                  : Drawer(
+                      child: PosNavigationSidebar(
+                        role: _activeRole,
+                        isStandalone: _localMode,
+                        isOnline: _online,
+                        permissions: MobileBackofficePermissions.fromMap(
+                          _backofficePermissions,
+                        ),
+                        storeName: _activeStoreName,
+                        selectedIndex: _tab,
+                        selectedAction: _activeNavigationAction,
+                        pendingCount: _pending,
+                        isPhoneDrawer: true,
+                        onDestinationSelected: _selectMainTab,
+                        onAction: _handleNavigationAction,
+                      ),
+                    ),
+              appBar: PosShiftHeaderBar(
+                storeName: _activeStoreName,
+                storeLogo: _storeSettings['store_logo_blob'] is Uint8List
+                    ? Image.memory(
+                        _storeSettings['store_logo_blob'] as Uint8List,
+                        width: 34,
+                        height: 34,
+                        fit: BoxFit.contain,
+                      )
+                    : null,
+                showStatusInHeader: showStatusInHeader,
+                isPhoneLayout: phoneLayout,
+                locked: _locked,
+                selectedIndex: _tab,
+                canUseCameraScanner: _canUseCameraScanner,
+                hasMultipleRemoteStores:
+                    !_localMode && _authorizedRemoteStores.length > 1,
+                standalone: _localMode,
+                online: _online,
+                pendingCount: _pending,
+                hasBusinessDay: _day != null,
+                hasShift: _shift != null,
+                cashierName: '${_shift?['cashier_name'] ?? ''}'.trim(),
+                daySales: DashboardScreen.netSales(_day),
+                onSwitchStore: _switchRemoteStore,
+                onScanBarcode: _openScanner,
+                onShiftActions: () =>
+                    _showWorkflow(PosNavigationAction.shiftActions),
+                onSync: _syncOnReconnect,
+                onLock: _lock,
+              ),
+              body: Row(
+                children: [
+                  if (!phoneLayout && !_locked)
+                    PosNavigationSidebar(
                       role: _activeRole,
                       isStandalone: _localMode,
                       isOnline: _online,
@@ -4566,128 +5178,115 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                       ),
                       storeName: _activeStoreName,
                       selectedIndex: _tab,
+                      selectedAction: _activeNavigationAction,
                       pendingCount: _pending,
-                      isPhoneDrawer: true,
-                      onDestinationSelected: (index) =>
-                          setState(() => _tab = index),
+                      initiallyExpanded: extendedRail,
+                      onDestinationSelected: _selectMainTab,
                       onAction: _handleNavigationAction,
                     ),
-                  ),
-            appBar: PosShiftHeaderBar(
-              storeName: _activeStoreName,
-              storeLogo: _storeSettings['store_logo_blob'] is Uint8List
-                  ? Image.memory(
-                      _storeSettings['store_logo_blob'] as Uint8List,
-                      width: 34,
-                      height: 34,
-                      fit: BoxFit.contain,
-                    )
-                  : null,
-              showStatusInHeader: showStatusInHeader,
-              isPhoneLayout: phoneLayout,
-              locked: _locked,
-              selectedIndex: _tab,
-              canUseCameraScanner: _canUseCameraScanner,
-              hasMultipleRemoteStores:
-                  !_localMode && _authorizedRemoteStores.length > 1,
-              standalone: _localMode,
-              online: _online,
-              pendingCount: _pending,
-              hasBusinessDay: _day != null,
-              hasShift: _shift != null,
-              cashierName: '${_shift?['cashier_name'] ?? ''}'.trim(),
-              daySales: DashboardScreen.netSales(_day),
-              onSwitchStore: _switchRemoteStore,
-              onScanBarcode: _openScanner,
-              onShiftActions: _showShiftDrawer,
-              onSync: _syncOnReconnect,
-              onLock: _lock,
-            ),
-            body: Row(
-              children: [
-                if (!phoneLayout && !_locked)
-                  PosNavigationSidebar(
-                    role: _activeRole,
-                    isStandalone: _localMode,
-                    isOnline: _online,
-                    permissions: MobileBackofficePermissions.fromMap(
-                      _backofficePermissions,
-                    ),
-                    storeName: _activeStoreName,
-                    selectedIndex: _tab,
-                    pendingCount: _pending,
-                    initiallyExpanded: extendedRail,
-                    onDestinationSelected: (index) =>
-                        setState(() => _tab = index),
-                    onAction: _handleNavigationAction,
-                  ),
-                Expanded(
-                  child: Stack(
-                    children: [
-                      Column(
-                        children: [
-                          if (!showStatusInHeader && !_locked)
-                            PosShiftStatusBar(
-                              standalone: _localMode,
-                              online: _online,
-                              pendingCount: _pending,
-                              hasBusinessDay: _day != null,
-                              hasShift: _shift != null,
-                              cashierName: '${_shift?['cashier_name'] ?? ''}'
-                                  .trim(),
-                              daySales: DashboardScreen.netSales(_day),
-                            ),
-                          if (_error != null && !_locked)
-                            MaterialBanner(
-                              content: Text(_error!),
-                              actions: [
-                                TextButton(
-                                  onPressed: () =>
-                                      setState(() => _error = null),
-                                  child: const Text('Dismiss'),
-                                ),
-                              ],
-                            ),
-                          Expanded(
-                            child: switch (_tab) {
-                              0 => _posView(),
-                              1 => _historyView(),
-                              _ => DashboardScreen(
-                                tenant: _tenant,
-                                entitlements: _entitlements,
-                                subscription: _subscription,
-                                storeSettings: _storeSettings,
-                                activeStoreUuid: _remoteStoreUuid,
-                                businessDay: _day,
-                                currentShift: _shift,
-                                lowStockCount: _lowStockCount,
-                                pendingOfflineSales: _pending,
+                  Expanded(
+                    child: Stack(
+                      children: [
+                        Column(
+                          children: [
+                            if (!showStatusInHeader && !_locked)
+                              PosShiftStatusBar(
                                 standalone: _localMode,
                                 online: _online,
-                                lastCloudRefresh: _lastCloudRefresh,
-                                onOpenShiftActions: _showShiftDrawer,
-                                onOpenAdminPortal: _canOpenWebAdminPortal
-                                    ? () => _openAdminPortal('/reports')
-                                    : null,
+                                pendingCount: _pending,
+                                hasBusinessDay: _day != null,
+                                hasShift: _shift != null,
+                                cashierName: '${_shift?['cashier_name'] ?? ''}'
+                                    .trim(),
+                                daySales: DashboardScreen.netSales(_day),
                               ),
-                            },
-                          ),
-                        ],
-                      ),
-                      if (_locked) _lockScreen(),
-                    ],
+                            if (_error != null && !_locked)
+                              MaterialBanner(
+                                content: Text(_error!),
+                                actions: [
+                                  TextButton(
+                                    onPressed: () =>
+                                        setState(() => _error = null),
+                                    child: const Text('Dismiss'),
+                                  ),
+                                ],
+                              ),
+                            Expanded(
+                              child: IndexedStack(
+                                index: _showingBackoffice ? 1 : 0,
+                                children: [
+                                  _mainWorkspace(),
+                                  if (_showingBackoffice ||
+                                      _backofficeAuthorizedBy != null)
+                                    LocalBackofficeScreen(
+                                      key: ValueKey(
+                                        'embedded-backoffice-${_remoteStoreUuid ?? _localStoreProfile?['store_uuid'] ?? ''}',
+                                      ),
+                                      database: _db,
+                                      printController: ref.read(
+                                        posPrintControllerProvider,
+                                      ),
+                                      authorizedBy:
+                                          _backofficeAuthorizedBy ??
+                                          _settingsAuthorizedBy ??
+                                          const {},
+                                      standalone: _localMode,
+                                      online: _online,
+                                      userRole:
+                                          '${_backofficeAuthorizedBy?['role'] ?? _settingsAuthorizedBy?['role'] ?? _activeRole}',
+                                      permissions: _backofficePermissions,
+                                      api: _api,
+                                      onRefreshCloudBootstrap:
+                                          _refreshRemoteBootstrap,
+                                      storeName: _activeStoreName,
+                                      onOpenAdminPortal: !_canOpenWebAdminPortal
+                                          ? null
+                                          : () => _openAdminPortal('/settings'),
+                                      onSaveWorkspaceSettings:
+                                          _saveWorkspaceSettings,
+                                      onThemeChanged: (themeSeedKey) {
+                                        ref
+                                                .read(
+                                                  themeSeedKeyProvider.notifier,
+                                                )
+                                                .state =
+                                            themeSeedKey;
+                                      },
+                                      onAdjustLoyaltyPoints:
+                                          _syncPointsAdjustment,
+                                      initialSection: _backofficeSection,
+                                      embedded: true,
+                                      onSectionChanged:
+                                          _selectBackofficeSection,
+                                      settingsUnlocked:
+                                          _settingsAuthorizedBy != null,
+                                      onLockSettings: _lockSettings,
+                                      onUnlockSettings: () =>
+                                          unawaited(_requestSettingsUnlock()),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                        if (_locked) _lockScreen(),
+                      ],
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
+              bottomNavigationBar:
+                  width < 600 &&
+                      !_locked &&
+                      !_showingBackoffice &&
+                      !_isWorkflowPane
+                  ? PosAdaptiveBottomNavigationBar(
+                      selectedIndex: _tab,
+                      pendingCount: _pending,
+                      onDestinationSelected: _selectMainTab,
+                    )
+                  : null,
             ),
-            bottomNavigationBar: width < 600 && !_locked
-                ? PosAdaptiveBottomNavigationBar(
-                    selectedIndex: _tab,
-                    pendingCount: _pending,
-                    onDestinationSelected: (index) =>
-                        setState(() => _tab = index),
-                  )
-                : null,
           ),
         ),
       ),
@@ -4698,16 +5297,20 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   Widget _lockScreen() {
     final title = _day == null
-        ? 'Store Closed'
+        ? (_businessDayClosed ? 'Business Day Closed' : 'Store Closed')
         : _shift == null
         ? 'No Active Shift'
         : 'Register Locked';
-    final action = _day == null
+    final action = _businessDayClosed && _canManageBusinessDay
+        ? _reopenBusinessDay
+        : _day == null
         ? _startDay
         : _shift == null
         ? _startShift
         : _unlock;
-    final button = _day == null
+    final button = _businessDayClosed && _canManageBusinessDay
+        ? 'Reopen Business Day'
+        : _day == null
         ? 'Start Business Day'
         : _shift == null
         ? 'Start Shift'
@@ -4731,15 +5334,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    _day == null
+                    _businessDayClosed
+                        ? 'A finalized Z-Reading exists. Manager or Owner PIN and a reopen reason are required.'
+                        : _day == null
                         ? 'An administrator PIN is required to open today’s counter.'
                         : _shift == null
-                        ? 'A cashier PIN and opening float are required.'
+                        ? _canManageBusinessDay
+                              ? 'Start another shift, or close the business day with a Z-Reading.'
+                              : 'A cashier PIN and opening float are required.'
                         : 'Enter your staff PIN to continue.',
                     textAlign: TextAlign.center,
                     style: const TextStyle(color: Colors.white70),
                   ),
-                  if (_day == null)
+                  if (_day == null && !_businessDayClosed)
                     const Padding(
                       padding: EdgeInsets.only(top: 18),
                       child: Text(
@@ -4751,7 +5358,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   FilledButton.icon(
                     onPressed: action,
                     icon: Icon(
-                      _day == null
+                      _businessDayClosed
+                          ? Icons.lock_open_outlined
+                          : _day == null
                           ? Icons.today
                           : _shift == null
                           ? Icons.play_arrow
@@ -4759,6 +5368,20 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                     ),
                     label: Text(button),
                   ),
+                  if (_day != null &&
+                      _shift == null &&
+                      _canManageBusinessDay) ...[
+                    const SizedBox(height: 12),
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.white,
+                        side: const BorderSide(color: Colors.white70),
+                      ),
+                      onPressed: _endDay,
+                      icon: const Icon(Icons.summarize_outlined),
+                      label: const Text('Close Business Day · Z-Reading'),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -4943,7 +5566,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         return Column(
           children: [
             Expanded(child: products),
-            if (_cart.isNotEmpty || _parkedOrders.isNotEmpty) _cartFooter(),
+            _cartFooter(),
           ],
         );
       },
@@ -5034,7 +5657,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   Widget _orderAndLoyaltyControls() => PosOrderAndLoyaltyControls(
     isRestaurant: _isRestaurant,
     orderType: _orderType,
-    onOrderTypeChanged: (value) => setState(() => _orderType = value),
+    onOrderTypeChanged: (value) => setState(() {
+      _orderType = value;
+      if (value != 'dine_in') _tableLabel = null;
+    }),
     onTableLabelChanged: (value) => _tableLabel = value,
     hasLoyalty: _hasLoyalty,
     loyaltySearchController: _loyaltySearch,
@@ -5123,10 +5749,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         Theme.of(context).extension<PosSemanticColors>() ??
         PosSemanticColors.locked;
     final stock = _number(product['stock_qty']);
+    final variants = _activeVariants(product);
     final category = _categories.where(
       (item) => item['id'] == product['category_id'],
     );
-    final outOfStock = product['track_inventory'] == true && stock <= 0;
+    final outOfStock =
+        variants.isEmpty && product['track_inventory'] == true && stock <= 0;
     final lowStock =
         product['track_inventory'] == true &&
         (stock <= _number(product['low_stock_threshold']) ||
@@ -5152,15 +5780,26 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         : categoryName.isNotEmpty
         ? categoryName.substring(0, 1).toUpperCase()
         : '•';
-    final stockLabel = outOfStock
+    final stockLabel = variants.isNotEmpty
+        ? 'Choose option'
+        : outOfStock
         ? 'Out of stock'
         : _isPharmacy && batchList.isNotEmpty
         ? 'Batch ${batchList.first['batch_number'] ?? ''} · ${batchList.first['expiry_date'] ?? ''}'
         : 'Stock ${stock.toStringAsFixed(product['allows_decimal_quantity'] == true ? 2 : 0)} ${product['unit_name'] ?? ''}';
+    final variantPrices = variants
+        .map((variant) => _number(variant['selling_price']))
+        .where((price) => price.isFinite)
+        .toList();
+    final priceLabel = variants.isEmpty
+        ? _money(_price(product))
+        : variantPrices.isEmpty
+        ? 'Choose option'
+        : 'From ${_money(variantPrices.reduce((a, b) => a < b ? a : b))}';
     return PosProductCard(
       product: product,
       fallbackLabel: fallbackLabel,
-      priceLabel: _money(_price(product)),
+      priceLabel: priceLabel,
       stockLabel: stockLabel,
       stockColor: stockColor,
       categoryColor: categoryColor,
@@ -5889,15 +6528,38 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   Widget _historyView() {
+    const header = PosPageHeader(
+      icon: Icons.receipt_long_outlined,
+      title: 'Receipts',
+      subtitle: 'Completed and offline-queued sales.',
+    );
     if (_receipts.isEmpty) {
-      return const Center(
-        child: Text('Completed and offline-queued sales will appear here.'),
+      return Column(
+        children: [
+          const Padding(
+            padding: EdgeInsets.fromLTRB(16, 20, 16, 12),
+            child: header,
+          ),
+          const Expanded(
+            child: Center(
+              child: Text(
+                'Completed and offline-queued sales will appear here.',
+              ),
+            ),
+          ),
+        ],
       );
     }
     return ListView.builder(
-      itemCount: _receipts.length,
+      itemCount: _receipts.length + 1,
       itemBuilder: (context, index) {
-        final receipt = _receipts[index];
+        if (index == 0) {
+          return const Padding(
+            padding: EdgeInsets.fromLTRB(16, 20, 16, 12),
+            child: header,
+          );
+        }
+        final receipt = _receipts[index - 1];
         final sale = receipt['sale'] is Map
             ? Map<String, dynamic>.from(receipt['sale'] as Map)
             : receipt;
@@ -5918,29 +6580,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               '${receipt['receipt_no'] ?? sale['order_number'] ?? 'Offline'} · ${sale['sold_at'] ?? ''}',
             ),
             trailing: const Icon(Icons.chevron_right),
-            onTap: () => Navigator.push<void>(
-              context,
-              MaterialPageRoute(
-                builder: (_) => ReceiptScreen(
-                  receipt: receipt,
-                  settings: {
-                    ..._settings,
-                    'store_logo_blob': _storeSettings['store_logo_blob'],
-                  },
-                  database: _db,
-                  storeSettings: _storeSettings,
-                  printerSettings: _storeSettings,
-                  printController: ref.read(posPrintControllerProvider),
-                  cloudMode: !_localMode,
-                  onlineActionsAvailable: () => canRunOnlineAction(
-                    online: _online,
-                    localMode: _localMode,
-                  ),
-                  onVoidSale: _voidSale,
-                  onRefundSale: _refundSale,
-                ),
-              ),
-            ),
+            onTap: () => _openReceipt(receipt),
           ),
         );
       },
@@ -6116,16 +6756,6 @@ class _PaymentResult {
   const _PaymentResult(this.legs);
 
   final List<_PaymentLegDraft> legs;
-}
-
-enum _ShiftDrawerAction {
-  xReading,
-  pettyCashIn,
-  pettyCashOut,
-  endShift,
-  endDay,
-  startShift,
-  startDay,
 }
 
 class _CheckoutSheet extends StatefulWidget {
@@ -6327,6 +6957,9 @@ class _CheckoutSheetState extends State<_CheckoutSheet> {
         _method == accounting.TenderMethod.cash && tendered > remaining
         ? tendered - remaining
         : 0;
+    final sheetHeight = (MediaQuery.sizeOf(context).height * 0.78)
+        .clamp(520.0, 660.0)
+        .toDouble();
     return SafeArea(
       top: false,
       minimum: const EdgeInsets.only(bottom: 12),
@@ -6338,191 +6971,287 @@ class _CheckoutSheetState extends State<_CheckoutSheet> {
           12 + MediaQuery.viewInsetsOf(context).bottom,
         ),
         child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 560),
-            child: SingleChildScrollView(
-              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          child: SizedBox(
+            key: const ValueKey('checkout-sheet-panel'),
+            height: sheetHeight,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 560),
               child: Column(
-                mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Text(
-                    'Checkout · ${_money(widget.total)}',
-                    style: AppTextStyles.total.copyWith(fontSize: 20),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    'Remaining due  ${_money(accounting.pesosFromCents(remaining))}',
-                    style: AppTextStyles.price,
-                  ),
-                  if (widget.tax.taxRegime ==
-                      accounting.TaxRegime.percentageTax)
-                    const Padding(
-                      padding: EdgeInsets.only(top: 6),
-                      child: Text(
-                        'Percentage Tax is a business filing regime; no line tax is added to this receipt.',
-                        style: TextStyle(color: AppColors.inkSecondary),
-                      ),
-                    ),
-                  if (!widget.tax.isVatRegistered)
-                    const Align(
-                      alignment: Alignment.centerLeft,
-                      child: Text(
-                        'No VAT charged on receipt',
-                        style: TextStyle(
-                          color: AppColors.inkSecondary,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    )
-                  else
-                    for (final entry in {
-                      'VATable Sales': widget.tax.taxableSalesTotal,
-                      'VAT Amount': widget.tax.vatAmount,
-                      'VAT-Exempt Sales': widget.tax.vatExemptSalesTotal,
-                      'Zero-Rated Sales': widget.tax.zeroRatedSalesTotal,
-                      'Senior/PWD Discount':
-                          -widget.tax.seniorPwdDiscountAmount,
-                    }.entries)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 2),
-                        child: Row(
-                          children: [
-                            Expanded(
+                  Expanded(
+                    child: SingleChildScrollView(
+                      keyboardDismissBehavior:
+                          ScrollViewKeyboardDismissBehavior.onDrag,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  'Checkout · ${_money(widget.total)}',
+                                  style: AppTextStyles.total.copyWith(
+                                    fontSize: 20,
+                                  ),
+                                ),
+                              ),
+                              IconButton(
+                                tooltip: 'Close checkout',
+                                onPressed: () => Navigator.of(context).pop(),
+                                icon: const Icon(Icons.close),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            'Remaining due  ${_money(accounting.pesosFromCents(remaining))}',
+                            style: AppTextStyles.price,
+                          ),
+                          if (widget.tax.taxRegime ==
+                              accounting.TaxRegime.percentageTax)
+                            const Padding(
+                              padding: EdgeInsets.only(top: 6),
                               child: Text(
-                                entry.key,
-                                style: const TextStyle(
+                                'Percentage Tax is a business filing regime; no line tax is added to this receipt.',
+                                style: TextStyle(color: AppColors.inkSecondary),
+                              ),
+                            ),
+                          if (!widget.tax.isVatRegistered)
+                            const Align(
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                'No VAT charged on receipt',
+                                style: TextStyle(
                                   color: AppColors.inkSecondary,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            )
+                          else
+                            for (final entry in {
+                              'VATable Sales': widget.tax.taxableSalesTotal,
+                              'VAT Amount': widget.tax.vatAmount,
+                              'VAT-Exempt Sales':
+                                  widget.tax.vatExemptSalesTotal,
+                              'Zero-Rated Sales':
+                                  widget.tax.zeroRatedSalesTotal,
+                              'Senior/PWD Discount':
+                                  -widget.tax.seniorPwdDiscountAmount,
+                            }.entries)
+                              Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 2,
+                                ),
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        entry.key,
+                                        style: const TextStyle(
+                                          color: AppColors.inkSecondary,
+                                        ),
+                                      ),
+                                    ),
+                                    Text(
+                                      '₱${entry.value.toStringAsFixed(2)}',
+                                      style: AppTextStyles.quantity,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                          const SizedBox(height: 14),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 4,
+                            children: [
+                              for (final (method, label) in paymentOptions)
+                                ChoiceChip(
+                                  label: Text(label),
+                                  selected: _method == method,
+                                  onSelected: (_) => setState(() {
+                                    _method = method;
+                                    _verifiedCurrentEwallet = false;
+                                  }),
+                                ),
+                            ],
+                          ),
+                          if (_isEwallet) ...[
+                            const SizedBox(height: 10),
+                            Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: AppColors.warningSoft,
+                                border: Border.all(color: AppColors.warning),
+                                borderRadius: BorderRadius.circular(
+                                  AppRadius.control,
+                                ),
+                              ),
+                              child: const Text(
+                                'DISPLAY ONLY — Verify payment received in your GCash/Maya app before confirming.',
+                                style: TextStyle(
+                                  color: AppColors.inkPrimary,
+                                  fontWeight: FontWeight.w700,
                                 ),
                               ),
                             ),
-                            Text(
-                              '₱${entry.value.toStringAsFixed(2)}',
-                              style: AppTextStyles.quantity,
+                            if (_currentQr != null)
+                              Align(
+                                alignment: Alignment.centerLeft,
+                                child: TextButton.icon(
+                                  onPressed: _showStoreQr,
+                                  icon: const Icon(Icons.qr_code_2),
+                                  label: const Text('Show Store QR'),
+                                ),
+                              ),
+                            CheckboxListTile(
+                              contentPadding: EdgeInsets.zero,
+                              value: _verifiedCurrentEwallet,
+                              title: const Text(
+                                'I verified payment was received',
+                              ),
+                              onChanged: (value) => setState(
+                                () => _verifiedCurrentEwallet = value ?? false,
+                              ),
                             ),
                           ],
-                        ),
-                      ),
-                  const SizedBox(height: 14),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 4,
-                    children: [
-                      for (final (method, label) in paymentOptions)
-                        ChoiceChip(
-                          label: Text(label),
-                          selected: _method == method,
-                          onSelected: (_) => setState(() {
-                            _method = method;
-                            _verifiedCurrentEwallet = false;
-                          }),
-                        ),
-                    ],
-                  ),
-                  if (_isEwallet) ...[
-                    const SizedBox(height: 10),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: AppColors.warningSoft,
-                        border: Border.all(color: AppColors.warning),
-                        borderRadius: BorderRadius.circular(AppRadius.control),
-                      ),
-                      child: const Text(
-                        'DISPLAY ONLY — Verify payment received in your GCash/Maya app before confirming.',
-                        style: TextStyle(
-                          color: AppColors.inkPrimary,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                    if (_currentQr != null)
-                      Align(
-                        alignment: Alignment.centerLeft,
-                        child: TextButton.icon(
-                          onPressed: _showStoreQr,
-                          icon: const Icon(Icons.qr_code_2),
-                          label: const Text('Show Store QR'),
-                        ),
-                      ),
-                    CheckboxListTile(
-                      contentPadding: EdgeInsets.zero,
-                      value: _verifiedCurrentEwallet,
-                      title: const Text('I verified payment was received'),
-                      onChanged: (value) => setState(
-                        () => _verifiedCurrentEwallet = value ?? false,
-                      ),
-                    ),
-                  ],
-                  if (_legs.isNotEmpty) ...[
-                    const SizedBox(height: 8),
-                    for (final leg in _legs)
-                      Align(
-                        alignment: Alignment.centerLeft,
-                        child: Text(
-                          '${switch (leg.method) {
-                            accounting.TenderMethod.loyaltyPoints => 'LOYALTY POINTS',
-                            accounting.TenderMethod.bank => 'BANK TRANSFER',
-                            _ => leg.method.name.toUpperCase(),
-                          }} · ${_money(accounting.pesosFromCents(leg.tenderedCentavos))}',
-                        ),
-                      ),
-                  ],
-                  if (remaining > 0) ...[
-                    const SizedBox(height: 12),
-                    TextField(
-                      controller: _tender,
-                      style: AppTextStyles.price,
-                      keyboardType: const TextInputType.numberWithOptions(
-                        decimal: true,
-                      ),
-                      onChanged: (_) => setState(() {}),
-                      decoration: const InputDecoration(
-                        prefixText: '₱ ',
-                        labelText: 'Tender amount',
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        ActionChip(
-                          avatar: const Icon(Icons.done, size: 16),
-                          label: Text(
-                            'Exact ${_money(accounting.pesosFromCents(remaining))}',
-                          ),
-                          onPressed: _setExactAmount,
-                        ),
-                        if (_method == accounting.TenderMethod.cash)
-                          for (final bill in [20, 50, 100, 500, 1000])
-                            ActionChip(
-                              label: Text('₱$bill'),
-                              onPressed: () =>
-                                  setState(() => _tender.text = '$bill'),
+                          if (_legs.isNotEmpty) ...[
+                            const SizedBox(height: 8),
+                            for (final leg in _legs)
+                              Align(
+                                alignment: Alignment.centerLeft,
+                                child: Text(
+                                  '${switch (leg.method) {
+                                    accounting.TenderMethod.loyaltyPoints => 'LOYALTY POINTS',
+                                    accounting.TenderMethod.bank => 'BANK TRANSFER',
+                                    _ => leg.method.name.toUpperCase(),
+                                  }} · ${_money(accounting.pesosFromCents(leg.tenderedCentavos))}',
+                                ),
+                              ),
+                          ],
+                          if (remaining > 0) ...[
+                            const SizedBox(height: 12),
+                            TextField(
+                              controller: _tender,
+                              style: AppTextStyles.price,
+                              keyboardType:
+                                  const TextInputType.numberWithOptions(
+                                    decimal: true,
+                                  ),
+                              onChanged: (_) => setState(() {}),
+                              decoration: const InputDecoration(
+                                prefixText: '₱ ',
+                                labelText: 'Tender amount',
+                              ),
                             ),
-                      ],
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: [
+                                ActionChip(
+                                  avatar: const Icon(Icons.done, size: 16),
+                                  label: Text(
+                                    'Exact ${_money(accounting.pesosFromCents(remaining))}',
+                                  ),
+                                  onPressed: _setExactAmount,
+                                ),
+                                if (_method == accounting.TenderMethod.cash)
+                                  for (final bill in [20, 50, 100, 500, 1000])
+                                    ActionChip(
+                                      label: Text('₱$bill'),
+                                      onPressed: () => setState(
+                                        () => _tender.text = '$bill',
+                                      ),
+                                    ),
+                              ],
+                            ),
+                            if (_method == accounting.TenderMethod.cash) ...[
+                              Text(
+                                'Change  ${_money(accounting.pesosFromCents(changeCentavos))}',
+                                style: AppTextStyles.price,
+                              ),
+                            ] else
+                              Padding(
+                                padding: const EdgeInsets.only(top: 12),
+                                child: TextField(
+                                  controller: _reference,
+                                  decoration: InputDecoration(
+                                    labelText:
+                                        _method == accounting.TenderMethod.bank
+                                        ? 'Bank transfer reference number (optional)'
+                                        : 'Reference number (optional)',
+                                  ),
+                                ),
+                              ),
+                          ],
+                          if (completesWithCurrent && tendered > 0) ...[
+                            const SizedBox(height: 12),
+                            Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: AppColors.successSoft,
+                                border: Border.all(
+                                  color: AppColors.success.withValues(
+                                    alpha: 0.45,
+                                  ),
+                                ),
+                                borderRadius: BorderRadius.circular(
+                                  AppRadius.control,
+                                ),
+                              ),
+                              child: Row(
+                                children: [
+                                  const Icon(
+                                    Icons.check_circle,
+                                    color: AppColors.success,
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        const Text(
+                                          'Payment ready',
+                                          style: TextStyle(
+                                            color: AppColors.success,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          '${switch (_method) {
+                                            accounting.TenderMethod.bank => 'Bank transfer',
+                                            accounting.TenderMethod.gcash => 'GCash',
+                                            accounting.TenderMethod.maya => 'Maya',
+                                            _ => 'Cash',
+                                          }} · Tendered ${_money(accounting.pesosFromCents(tendered))}',
+                                          style: const TextStyle(
+                                            color: AppColors.inkSecondary,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  if (changeCentavos > 0)
+                                    Text(
+                                      'Change ${_money(accounting.pesosFromCents(changeCentavos))}',
+                                      style: AppTextStyles.price.copyWith(
+                                        color: AppColors.success,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 14),
+                        ],
+                      ),
                     ),
-                    if (_method == accounting.TenderMethod.cash) ...[
-                      Text(
-                        'Change  ${_money(accounting.pesosFromCents(changeCentavos))}',
-                        style: AppTextStyles.price,
-                      ),
-                    ] else
-                      Padding(
-                        padding: const EdgeInsets.only(top: 12),
-                        child: TextField(
-                          controller: _reference,
-                          decoration: InputDecoration(
-                            labelText: _method == accounting.TenderMethod.bank
-                                ? 'Bank transfer reference number (optional)'
-                                : 'Reference number (optional)',
-                          ),
-                        ),
-                      ),
-                  ],
-                  const SizedBox(height: 14),
+                  ),
+                  const SizedBox(height: 12),
                   Row(
                     children: [
                       if (remaining > 0 &&
@@ -7185,7 +7914,7 @@ class _ZReadingScreen extends StatelessWidget {
               ),
               FilledButton(
                 onPressed: () => Navigator.pop(context),
-                child: const Text('Close Z-Reading'),
+                child: const Text('Close Business Day'),
               ),
             ],
           ),

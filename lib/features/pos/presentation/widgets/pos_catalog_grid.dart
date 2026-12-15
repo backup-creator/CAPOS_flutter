@@ -181,7 +181,7 @@ class PosCatalogGrid extends StatelessWidget {
                   crossAxisCount: columns,
                   crossAxisSpacing: 10,
                   mainAxisSpacing: 10,
-                  mainAxisExtent: 226,
+                  mainAxisExtent: 252,
                 ),
                 itemCount: filteredProducts.length,
                 itemBuilder: (context, index) =>

@@ -3163,6 +3163,83 @@ class PosDatabase {
     });
   }
 
+  Future<Map<String, dynamic>> reopenLocalBusinessDay({
+    required String reason,
+    required Map<String, dynamic> reopenedBy,
+  }) async {
+    if (reason.trim().length < 5) {
+      throw ArgumentError.value(
+        reason,
+        'reason',
+        'Reason must be at least 5 characters.',
+      );
+    }
+    return db.transaction((transaction) async {
+      final dayRows = await transaction.query(
+        'business_day',
+        columns: ['json'],
+        where: 'id = 1',
+        limit: 1,
+      );
+      Map<String, dynamic>? existing;
+      if (dayRows.isNotEmpty && dayRows.first['json'] is String) {
+        final decoded = jsonDecode(dayRows.first['json']! as String);
+        if (decoded is Map) {
+          existing = Map<String, dynamic>.from(decoded);
+        }
+      }
+      if (existing != null &&
+          '${existing['status'] ?? ''}'.toLowerCase() == 'open') {
+        throw StateError('A business day is already open.');
+      }
+
+      final latestRows = await transaction.query(
+        'app_data',
+        columns: ['json'],
+        where: 'key = ?',
+        whereArgs: const ['latest_z_reading'],
+        limit: 1,
+      );
+      Map<String, dynamic> reading = const {};
+      if (latestRows.isNotEmpty && latestRows.first['json'] is String) {
+        final decoded = jsonDecode(latestRows.first['json']! as String);
+        if (decoded is Map) {
+          reading = Map<String, dynamic>.from(decoded);
+        }
+      }
+      final now = DateTime.now();
+      final reopenedAt = now.toIso8601String();
+      final businessDate =
+          '${reading['business_date'] ?? now.toIso8601String().substring(0, 10)}';
+      final reopenedDay = <String, dynamic>{
+        'id': 1,
+        'uuid': existing?['uuid'] ?? const Uuid().v4(),
+        'business_date': businessDate,
+        'status': 'open',
+        'opened_at': reopenedAt,
+        'opened_by': reopenedBy['id'],
+        'reopen_reason': reason.trim(),
+        'reopened_at': reopenedAt,
+        'reopened_by': reopenedBy,
+      };
+      await transaction.insert('business_day', {
+        'id': 1,
+        'json': jsonEncode(reopenedDay),
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+      await transaction.insert('app_data', {
+        'key': 'latest_z_reading',
+        'json': jsonEncode({
+          ...reading,
+          'reopen_reason': reason.trim(),
+          'reopened_at': reopenedAt,
+          'reopened_by': reopenedBy,
+        }),
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      return reopenedDay;
+    });
+  }
+
   Future<ReceiptNumbers> allocateReceiptNumbers({
     required String businessDayId,
     required String businessDate,

@@ -72,6 +72,7 @@ class PosOrderAndLoyaltyControls extends StatelessWidget {
                 segments: const [
                   ButtonSegment(value: 'dine_in', label: Text('Dine-In')),
                   ButtonSegment(value: 'take_out', label: Text('Take-Out')),
+                  ButtonSegment(value: 'delivery', label: Text('Delivery')),
                 ],
                 selected: {orderType},
                 onSelectionChanged: (value) => onOrderTypeChanged(value.first),

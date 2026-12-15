@@ -5,12 +5,12 @@ import 'package:material_ui/material_ui.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
-import 'package:share_plus/share_plus.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../../core/persistence/pos_database.dart';
 import '../../../core/network/online_action_policy.dart';
 import '../../../core/printing/pos_printer_transport.dart';
+import '../../../shared/presentation/pos_page_header.dart';
 import '../../printing/presentation/thermal_print_button.dart';
 import '../../operations/presentation/pin_pad_dialog.dart';
 import '../../../theme/app_theme.dart';
@@ -124,6 +124,16 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
         'TIN: ${widget.settings['tin']}',
       'Order #$orderNumber',
       'Receipt: ${_receipt['receipt_no'] ?? sale['order_number'] ?? 'Offline'}',
+      if ('${sale['order_type'] ?? ''}'.trim().isNotEmpty)
+        'Order Type: ${switch ('${sale['order_type']}'.toLowerCase()) {
+          'dine_in' => 'Dine-In',
+          'take_out' => 'Take-Out',
+          'delivery' => 'Delivery',
+          _ => '${sale['order_type']}',
+        }}',
+      if ('${sale['table_label'] ?? ''}'.trim().isNotEmpty &&
+          '${sale['order_type']}'.toLowerCase() == 'dine_in')
+        'Table: ${sale['table_label']}',
       '--------------------------------',
       for (final entry in items.whereType<Map>()) _receiptItemText(entry),
       '--------------------------------',
@@ -201,20 +211,6 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
 
   static String _money(dynamic value) => _number(value).toStringAsFixed(2);
 
-  Future<void> _share() async {
-    final id = '${_receipt['client_sale_id'] ?? sale['client_sale_id'] ?? ''}';
-    if (id.isEmpty) return;
-    final count = await widget.database.recordReceiptReprint(id);
-    if (!mounted) return;
-    setState(() => _receipt['reprint_count'] = count);
-    await SharePlus.instance.share(
-      ShareParams(
-        text: _receiptText(reprintNumber: count > 1 ? count - 1 : null),
-        subject: 'CA POS receipt',
-      ),
-    );
-  }
-
   Future<void> _print() async {
     final id = '${_receipt['client_sale_id'] ?? sale['client_sale_id'] ?? ''}';
     if (id.isEmpty) return;
@@ -243,6 +239,16 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
         );
         return document.save();
       },
+    );
+  }
+
+  Future<void> _printThermal() async {
+    await widget.printController.printSaleReceipt(
+      receipt: _receipt,
+      receiptSettings: widget.settings,
+      storeSettings: widget.storeSettings,
+      printerSettings: widget.printerSettings,
+      cashierName: sale['cashier_name']?.toString(),
     );
   }
 
@@ -371,86 +377,97 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
         : 58.0;
     final receiptWidth = paperWidth * 96 / 25.4;
     return Scaffold(
-      appBar: AppBar(title: Text('Order #$orderNumber')),
-      body: LayoutBuilder(
-        builder: (context, constraints) => SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(16, 20, 16, 24),
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 760),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  if (_isVoided)
-                    Container(
-                      margin: const EdgeInsets.only(bottom: 16),
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: AppColors.dangerSoft,
-                        border: Border.all(color: semantic.danger),
-                        borderRadius: BorderRadius.circular(AppRadius.control),
-                      ),
-                      child: Text(
-                        'VOIDED\n${sale['void_reason'] ?? _receipt['void_reason'] ?? ''}\n'
-                        '${sale['voided_at'] ?? _receipt['voided_at'] ?? ''}\n'
-                        '${(sale['voided_by_user'] ?? _receipt['voided_by_user']) is Map ? ((sale['voided_by_user'] ?? _receipt['voided_by_user']) as Map)['name'] ?? 'Manager' : 'Manager'}',
-                        style: TextStyle(
-                          color: semantic.danger,
-                          fontWeight: FontWeight.w700,
+      body: SafeArea(
+        child: LayoutBuilder(
+          builder: (context, constraints) => SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 760),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    PosPageHeader(
+                      icon: Icons.receipt_long_outlined,
+                      title: 'Order #$orderNumber',
+                      subtitle:
+                          'Review receipt details and transaction actions.',
+                      actions: [],
+                    ),
+                    const SizedBox(height: 16),
+                    if (_isVoided)
+                      Container(
+                        margin: const EdgeInsets.only(bottom: 16),
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: AppColors.dangerSoft,
+                          border: Border.all(color: semantic.danger),
+                          borderRadius: BorderRadius.circular(
+                            AppRadius.control,
+                          ),
+                        ),
+                        child: Text(
+                          'VOIDED\n${sale['void_reason'] ?? _receipt['void_reason'] ?? ''}\n'
+                          '${sale['voided_at'] ?? _receipt['voided_at'] ?? ''}\n'
+                          '${(sale['voided_by_user'] ?? _receipt['voided_by_user']) is Map ? ((sale['voided_by_user'] ?? _receipt['voided_by_user']) as Map)['name'] ?? 'Manager' : 'Manager'}',
+                          style: TextStyle(
+                            color: semantic.danger,
+                            fontWeight: FontWeight.w700,
+                          ),
                         ),
                       ),
-                    ),
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(20),
-                      child: Center(
-                        child: Container(
-                          width: math
-                              .min(
-                                receiptWidth,
-                                math.max(0.0, constraints.maxWidth - 72),
-                              )
-                              .toDouble(),
-                          padding: const EdgeInsets.all(18),
-                          decoration: BoxDecoration(
-                            color: AppColors.surface,
-                            border: Border.all(color: AppColors.border),
-                            borderRadius: BorderRadius.circular(
-                              AppRadius.control,
+                    Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(20),
+                        child: Center(
+                          child: Container(
+                            width: math
+                                .min(
+                                  receiptWidth,
+                                  math.max(0.0, constraints.maxWidth - 72),
+                                )
+                                .toDouble(),
+                            padding: const EdgeInsets.all(18),
+                            decoration: BoxDecoration(
+                              color: AppColors.surface,
+                              border: Border.all(color: AppColors.border),
+                              borderRadius: BorderRadius.circular(
+                                AppRadius.control,
+                              ),
                             ),
-                          ),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (widget.settings['store_logo_blob']
-                                  is Uint8List)
-                                Padding(
-                                  padding: const EdgeInsets.only(bottom: 12),
-                                  child: Image.memory(
-                                    widget.settings['store_logo_blob']
-                                        as Uint8List,
-                                    height: 64,
-                                    fit: BoxFit.contain,
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (widget.settings['store_logo_blob']
+                                    is Uint8List)
+                                  Padding(
+                                    padding: const EdgeInsets.only(bottom: 12),
+                                    child: Image.memory(
+                                      widget.settings['store_logo_blob']
+                                          as Uint8List,
+                                      height: 64,
+                                      fit: BoxFit.contain,
+                                    ),
+                                  ),
+                                SelectableText(
+                                  _receiptText(
+                                    reprintNumber: _reprintCount > 1
+                                        ? _reprintCount - 1
+                                        : null,
+                                  ),
+                                  style: const TextStyle(
+                                    fontFamily: 'monospace',
+                                    fontSize: 12,
                                   ),
                                 ),
-                              SelectableText(
-                                _receiptText(
-                                  reprintNumber: _reprintCount > 1
-                                      ? _reprintCount - 1
-                                      : null,
-                                ),
-                                style: const TextStyle(
-                                  fontFamily: 'monospace',
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
                         ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -467,45 +484,37 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          onPressed: _share,
-                          icon: const Icon(Icons.share_outlined),
-                          label: const Text('Share'),
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: FilledButton.icon(
+                  LayoutBuilder(
+                    builder: (context, constraints) {
+                      final reprintButtons = [
+                        OutlinedButton.icon(
                           onPressed: _print,
                           icon: const Icon(Icons.print_outlined),
-                          label: const Text('Print'),
+                          label: const Text('Reprint PDF'),
                         ),
-                      ),
-                    ],
-                  ),
-                  ThermalPrintButton(
-                    label: 'Print Thermal Receipt',
-                    onPrint: () => widget.printController.printSaleReceipt(
-                      receipt: _receipt,
-                      receiptSettings: widget.settings,
-                      storeSettings: widget.storeSettings,
-                      printerSettings: widget.printerSettings,
-                      cashierName: sale['cashier_name']?.toString(),
-                    ),
-                    printImmediately:
-                        PrinterSettings.fromMap(widget.printerSettings).enabled
-                        ? () => widget.printController.printSaleReceipt(
-                            receipt: _receipt,
-                            receiptSettings: widget.settings,
-                            storeSettings: widget.storeSettings,
-                            printerSettings: widget.printerSettings,
-                            cashierName: sale['cashier_name']?.toString(),
-                            allowDrawerKick: true,
-                          )
-                        : null,
+                        ThermalPrintButton(
+                          label: 'Thermal Reprint',
+                          onPrint: _printThermal,
+                        ),
+                      ];
+                      if (constraints.maxWidth < 520) {
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            reprintButtons[0],
+                            const SizedBox(height: 8),
+                            reprintButtons[1],
+                          ],
+                        );
+                      }
+                      return Row(
+                        children: [
+                          Expanded(child: reprintButtons[0]),
+                          const SizedBox(width: 12),
+                          Expanded(child: reprintButtons[1]),
+                        ],
+                      );
+                    },
                   ),
                   if (!_isVoided && sale['status'] == 'completed') ...[
                     const SizedBox(height: 8),

@@ -5,7 +5,6 @@ import '../../../../core/models/mobile_permissions.dart';
 enum PosNavigationAction {
   register,
   receipts,
-  parkedOrders,
   shiftActions,
   pettyCash,
   businessDay,
@@ -14,11 +13,7 @@ enum PosNavigationAction {
   inventory,
   staff,
   localSummary,
-  posControls,
-  storeSettings,
-  printerDevice,
-  backup,
-  webAdmin,
+  settings,
   managerTools,
   signOut,
 }
@@ -34,6 +29,7 @@ class PosNavigationSidebar extends StatefulWidget {
     required this.pendingCount,
     required this.onDestinationSelected,
     required this.onAction,
+    this.selectedAction,
     this.isPhoneDrawer = false,
     this.initiallyExpanded = true,
     super.key,
@@ -48,6 +44,7 @@ class PosNavigationSidebar extends StatefulWidget {
   final int pendingCount;
   final ValueChanged<int> onDestinationSelected;
   final ValueChanged<PosNavigationAction> onAction;
+  final PosNavigationAction? selectedAction;
   final bool isPhoneDrawer;
   final bool initiallyExpanded;
 
@@ -90,12 +87,6 @@ class _PosNavigationSidebarState extends State<PosNavigationSidebar> {
           PosNavigationAction.receipts,
           badge: widget.pendingCount > 0 ? '${widget.pendingCount}' : null,
         ),
-      const _NavigationEntry(
-        'Parked Orders',
-        Icons.pending_actions_outlined,
-        PosNavigationAction.parkedOrders,
-        subtitle: 'Device-local',
-      ),
     ];
 
     final shifts = <_NavigationEntry>[
@@ -114,12 +105,6 @@ class _PosNavigationSidebarState extends State<PosNavigationSidebar> {
           'Business Day & Z-Reading',
           Icons.summarize_outlined,
           PosNavigationAction.businessDay,
-        ),
-      if (!widget.isPhoneDrawer)
-        const _NavigationEntry(
-          'Dashboard',
-          Icons.dashboard_outlined,
-          PosNavigationAction.dashboard,
         ),
     ];
 
@@ -162,33 +147,9 @@ class _PosNavigationSidebarState extends State<PosNavigationSidebar> {
     final settings = <_NavigationEntry>[
       if (_isManager)
         const _NavigationEntry(
-          'POS Controls',
-          Icons.tune_outlined,
-          PosNavigationAction.posControls,
-        ),
-      if (_isManager && (_isOwner || widget.isStandalone))
-        const _NavigationEntry(
-          'Store, Tax & Receipt',
-          Icons.store_mall_directory_outlined,
-          PosNavigationAction.storeSettings,
-        ),
-      if (_isManager)
-        const _NavigationEntry(
-          'Printer & Device',
-          Icons.print_outlined,
-          PosNavigationAction.printerDevice,
-        ),
-      if (_isManager && widget.isStandalone)
-        const _NavigationEntry(
-          'Backup & Restore',
-          Icons.backup_outlined,
-          PosNavigationAction.backup,
-        ),
-      if (_isManager && !widget.isStandalone && widget.isOnline)
-        const _NavigationEntry(
-          'Web Admin Portal',
-          Icons.admin_panel_settings_outlined,
-          PosNavigationAction.webAdmin,
+          'Settings',
+          Icons.settings_outlined,
+          PosNavigationAction.settings,
         ),
     ];
 
@@ -256,14 +217,24 @@ class _PosNavigationSidebarState extends State<PosNavigationSidebar> {
                   : _collapsedItems(context),
             ),
             const Divider(height: 1),
-            _entryTile(
-              context,
-              const _NavigationEntry(
-                'Sign Out',
-                Icons.logout,
-                PosNavigationAction.signOut,
+            if (_expanded || widget.isPhoneDrawer)
+              _entryTile(
+                context,
+                const _NavigationEntry(
+                  'Sign Out',
+                  Icons.logout,
+                  PosNavigationAction.signOut,
+                ),
+              )
+            else
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: IconButton(
+                  tooltip: 'Sign Out',
+                  onPressed: () => _select(PosNavigationAction.signOut),
+                  icon: const Icon(Icons.logout),
+                ),
               ),
-            ),
           ],
         ),
       ),
@@ -273,23 +244,38 @@ class _PosNavigationSidebarState extends State<PosNavigationSidebar> {
   Widget _expandedGroups(BuildContext context) => ListView(
     padding: EdgeInsets.zero,
     children: [
-      for (final group in _groups)
-        ExpansionTile(
-          leading: Icon(group.icon),
-          title: Text(group.title),
-          initiallyExpanded: true,
-          children: [
-            for (final entry in group.entries) _entryTile(context, entry),
-          ],
+      _entryTile(
+        context,
+        const _NavigationEntry(
+          'Dashboard',
+          Icons.dashboard_outlined,
+          PosNavigationAction.dashboard,
         ),
+      ),
+      for (final group in _groups)
+        if (group.title == 'Settings' && group.entries.length == 1)
+          _entryTile(context, group.entries.single)
+        else
+          ExpansionTile(
+            leading: Icon(group.icon),
+            title: Text(group.title),
+            initiallyExpanded: true,
+            children: [
+              for (final entry in group.entries) _entryTile(context, entry),
+            ],
+          ),
     ],
   );
 
   Widget _collapsedItems(BuildContext context) => ListView(
     padding: EdgeInsets.zero,
     children: [
+      IconButton(
+        tooltip: 'Dashboard',
+        onPressed: () => _select(PosNavigationAction.dashboard),
+        icon: const Icon(Icons.dashboard_outlined),
+      ),
       for (final group in _groups) ...[
-        Tooltip(message: group.title, child: Icon(group.icon)),
         for (final entry in group.entries)
           IconButton(
             tooltip: entry.title,
@@ -315,12 +301,17 @@ class _PosNavigationSidebarState extends State<PosNavigationSidebar> {
     ),
   );
 
-  bool _isSelected(PosNavigationAction action) => switch (action) {
-    PosNavigationAction.register => widget.selectedIndex == 0,
-    PosNavigationAction.receipts => widget.selectedIndex == 1,
-    PosNavigationAction.dashboard => widget.selectedIndex == 2,
-    _ => false,
-  };
+  bool _isSelected(PosNavigationAction action) {
+    if (widget.selectedAction != null) {
+      return widget.selectedAction == action;
+    }
+    return switch (action) {
+      PosNavigationAction.register => widget.selectedIndex == 0,
+      PosNavigationAction.receipts => widget.selectedIndex == 1,
+      PosNavigationAction.dashboard => widget.selectedIndex == 2,
+      _ => false,
+    };
+  }
 
   void _select(PosNavigationAction action) {
     if (widget.isPhoneDrawer) Navigator.of(context).pop();

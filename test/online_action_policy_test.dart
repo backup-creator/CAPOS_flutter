@@ -6,21 +6,24 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   for (final action in ['refund', 'petty cash', 'loyalty points']) {
-    test('$action is blocked offline with the required message', () async {
-      var calls = 0;
-      final messages = <String>[];
-      final result = await runOnlineOnlyAction<int>(
-        available: canRunOnlineAction(online: false, localMode: false),
-        action: () async {
-          return calls++;
-        },
-        onMessage: messages.add,
-      );
+    test(
+      '$action is blocked offline in Cloud mode with the required message',
+      () async {
+        var calls = 0;
+        final messages = <String>[];
+        final result = await runOnlineOnlyAction<int>(
+          available: canRunOnlineAction(online: false, localMode: false),
+          action: () async {
+            return calls++;
+          },
+          onMessage: messages.add,
+        );
 
-      expect(result, isNull);
-      expect(calls, 0);
-      expect(messages, [requiresInternetConnectionMessage]);
-    });
+        expect(result, isNull);
+        expect(calls, 0);
+        expect(messages, [requiresInternetConnectionMessage]);
+      },
+    );
 
     test('$action network errors use the required message', () async {
       final messages = <String>[];

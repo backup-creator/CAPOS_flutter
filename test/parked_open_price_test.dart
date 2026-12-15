@@ -13,6 +13,57 @@ void main() {
   });
 
   test(
+    'delivery parked order round-trips order type and clears dine-in table',
+    () async {
+      final database = await PosDatabase.open(databasePath: ':memory:');
+      addTearDown(database.close);
+      await database.parkOrder(
+        id: 'delivery-1',
+        label: 'Delivery order',
+        cartPayload: {
+          'order_type': 'delivery',
+          'table_label': null,
+          'cart': [],
+        },
+        itemCount: 1,
+        subtotalCentavos: 0,
+      );
+
+      final parked = await database.parkedOrderById('delivery-1');
+      expect(parked, isNotNull);
+      final payload = jsonDecode(parked!['cart_payload_json'] as String);
+      expect(payload['order_type'], 'delivery');
+      expect(payload['table_label'], isNull);
+    },
+  );
+
+  test('Standalone business day reopen requires reason and persists audit metadata', () async {
+    final database = await PosDatabase.open(databasePath: ':memory:');
+    addTearDown(database.close);
+    await database.closeLocalBusinessDay(
+      reading: {'business_date': '2026-12-15', 'z_reading_number': 7},
+      cumulativeGrandTotal: 1000,
+    );
+
+    expect(
+      () => database.reopenLocalBusinessDay(
+        reason: 'fix',
+        reopenedBy: const {'id': 1, 'name': 'Owner', 'role': 'owner'},
+      ),
+      throwsArgumentError,
+    );
+
+    final reopened = await database.reopenLocalBusinessDay(
+      reason: 'Correction after Z-reading',
+      reopenedBy: const {'id': 1, 'name': 'Owner', 'role': 'owner'},
+    );
+    expect(reopened['status'], 'open');
+    expect(reopened['reopen_reason'], 'Correction after Z-reading');
+    expect(reopened['reopened_by']['role'], 'owner');
+    expect((await database.singleton('business_day'))?['status'], 'open');
+  });
+
+  test(
     'v10 to v11 migration preserves rows and permits open-price refunds',
     () async {
       final directory = await Directory.systemTemp.createTemp(

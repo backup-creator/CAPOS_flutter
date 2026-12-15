@@ -1,6 +1,8 @@
 import 'package:ca_pos_mobile/features/auth/presentation/local_store_screens.dart';
 import 'package:ca_pos_mobile/features/operations/presentation/pin_pad_dialog.dart';
 import 'package:ca_pos_mobile/features/operations/presentation/shift_pin_amount_dialog.dart';
+import 'package:ca_pos_mobile/shared/presentation/pin_code_keypad.dart';
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -15,22 +17,23 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              padding: const EdgeInsets.only(bottom: 24),
+              viewPadding: const EdgeInsets.only(bottom: 24),
+            ),
+            child: child!,
+          ),
           home: Builder(
-            builder: (context) => MediaQuery(
-              data: MediaQuery.of(context).copyWith(
-                padding: const EdgeInsets.only(bottom: 24),
-                viewPadding: const EdgeInsets.only(bottom: 24),
-              ),
-              child: Scaffold(
-                body: TextButton(
-                  onPressed: () => showDialog<String>(
-                    context: context,
-                    builder: (_) => const PinPadDialog(
-                      title: 'Admin PIN to start business day',
-                    ),
+            builder: (context) => Scaffold(
+              body: TextButton(
+                onPressed: () => showDialog<String>(
+                  context: context,
+                  builder: (_) => const PinPadDialog(
+                    title: 'Admin PIN to start business day',
                   ),
-                  child: const Text('Open PIN'),
                 ),
+                child: const Text('Open PIN'),
               ),
             ),
           ),
@@ -45,9 +48,50 @@ void main() {
       expect(lastKey, findsOneWidget);
       expect(tester.getRect(continueButton).bottom, lessThanOrEqualTo(444));
       expect(tester.getRect(lastKey).bottom, lessThanOrEqualTo(444));
+      expect(find.byType(Scrollable), findsNothing);
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('PIN pad stays compact on large desktop viewports', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: TextButton(
+              onPressed: () => showDialog<String>(
+                context: context,
+                builder: (_) => const PinPadDialog(
+                  title: 'Owner / Manager PIN for Store Backoffice',
+                ),
+              ),
+              child: const Text('Open PIN'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Open PIN'));
+    await tester.pumpAndSettle();
+
+    expect(
+      tester.getSize(find.byKey(const ValueKey('pin-pad-panel'))).height,
+      lessThanOrEqualTo(280),
+    );
+    expect(find.text('SECURE ENTRY'), findsOneWidget);
+    expect(find.byKey(const ValueKey('pin-keyboard-field')), findsOneWidget);
+    expect(find.byType(PinCodeKeypad), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 
   for (final size in [const Size(1280, 800), const Size(1024, 768)]) {
     testWidgets('standalone setup has no overflow at $size', (tester) async {
